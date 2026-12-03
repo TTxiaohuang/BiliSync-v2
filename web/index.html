@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BiliSync v2</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <strong>BiliSync</strong>
+      <span class="badge badge-muted">v2</span>
+    </div>
+    <nav class="tabs" id="nav-tabs">
+      <button class="tab active" data-tab="queue">任务队列 <span id="queue-count" class="count-pill">0</span></button>
+      <button class="tab" data-tab="history">历史记录</button>
+      <button class="tab" data-tab="settings">设置</button>
+    </nav>
+    <div class="topbar-actions">
+      <span id="worker-badge" class="badge badge-ok">运行中</span>
+      <button id="btn-toggle-pause" class="btn btn-sm btn-ghost">暂停队列</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="alert-banner" class="alert-banner hidden">
+      <div class="alert-text" id="alert-text"></div>
+      <div class="alert-actions">
+        <button class="btn btn-sm btn-ghost" id="btn-alert-settings">检查设置/Cookies</button>
+        <button class="btn btn-sm btn-primary" id="btn-alert-resume">恢复队列</button>
+      </div>
+    </div>
+
+    <!-- TAB 1: 任务队列 -->
+    <section id="tab-queue" class="tab-panel active">
+      <form id="enqueue-form" class="card enqueue-bar">
+        <input
+          id="url-input"
+          type="text"
+          class="input flex-1"
+          placeholder="粘贴 YouTube 单视频 / 播放列表 / 频道链接..."
+          autocomplete="off"
+          required
+        />
+        <label class="inline-field" title="导入播放列表或频道时的最大视频数">
+          <span>批量上限</span>
+          <input id="batch-limit" type="number" class="input input-num" min="1" max="200" value="20" />
+        </label>
+        <button type="submit" id="btn-enqueue" class="btn btn-primary">加入队列</button>
+      </form>
+
+      <div id="cooldown-banner" class="card cooldown-bar hidden">
+        <span id="cooldown-text">上传冷却中...</span>
+        <button id="btn-skip-cooldown" class="btn btn-sm btn-ghost">跳过冷却</button>
+      </div>
+
+      <div id="active-task-box" class="hidden"></div>
+
+      <div class="card">
+        <div class="card-header">
+          <h3>待处理队列</h3>
+          <button id="btn-clear-pending" class="btn btn-sm btn-ghost hidden">清空待处理</button>
+        </div>
+        <div id="pending-list" class="task-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 历史记录 -->
+    <section id="tab-history" class="tab-panel">
+      <div class="card">
+        <div class="card-header">
+          <h3>历史记录</h3>
+          <div class="filter-group" id="history-filters">
+            <button class="btn btn-sm active" data-filter="">全部</button>
+            <button class="btn btn-sm" data-filter="done">已上传</button>
+            <button class="btn btn-sm" data-filter="failed">失败</button>
+            <button class="btn btn-sm" data-filter="skipped">已跳过</button>
+          </div>
+        </div>
+        <div id="history-list" class="task-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 设置 -->
+    <section id="tab-settings" class="tab-panel">
+      <div class="card">
+        <div class="card-header"><h3>Cookies 凭证</h3></div>
+        <div class="cookie-grid">
+          <div class="cookie-box">
+            <div class="cookie-title"><strong>B 站 Cookies</strong> <span class="muted">(.txt / .json)</span></div>
+            <div id="cookie-bili-meta" class="muted small">检查中...</div>
+            <div class="row gap-8 mt-8">
+              <input type="file" id="file-bili" accept=".txt,.json" class="hidden" />
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-upload-bili">导入文件</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-test-bili">在线检测登录态</button>
+            </div>
+            <div id="cookie-bili-test" class="small mt-6"></div>
+          </div>
+
+          <div class="cookie-box">
+            <div class="cookie-title"><strong>YouTube Cookies</strong> <span class="muted">(.txt)</span></div>
+            <div id="cookie-yt-meta" class="muted small">检查中...</div>
+            <div class="row gap-8 mt-8">
+              <input type="file" id="file-yt" accept=".txt" class="hidden" />
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-upload-yt">导入文件</button>
+              <button type="button" class="btn btn-sm btn-ghost" id="btn-test-yt">格式检测</button>
+            </div>
+            <div id="cookie-yt-test" class="small mt-6"></div>
+          </div>
+        </div>
+      </div>
+
+      <form id="settings-form" class="card">
+        <div class="card-header">
+          <h3>AI 与任务参数</h3>
+          <button type="submit" class="btn btn-primary btn-sm">保存设置</button>
+        </div>
+
+        <div class="form-grid">
+          <label class="field">
+            <span>AI 服务商</span>
+            <select id="s-provider" class="input"></select>
+          </label>
+          <label class="field">
+            <span>模型名称</span>
+            <input id="s-model_name" type="text" class="input" />
+          </label>
+          <label class="field span-2">
+            <span>API Base URL</span>
+            <input id="s-api_base_url" type="text" class="input" />
+          </label>
+          <label class="field span-2">
+            <span>API Key</span>
+            <input id="s-api_key" type="password" class="input" autocomplete="off" />
+          </label>
+          <label class="field">
+            <span>默认兜底分区</span>
+            <select id="s-fallback_tid" class="input"></select>
+          </label>
+          <label class="field">
+            <span>HTTP/SOCKS 代理（留空直连）</span>
+            <input id="s-proxy" type="text" class="input" placeholder="如 http://127.0.0.1:7890" />
+          </label>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="form-grid">
+          <label class="field check-field span-2">
+            <input id="s-require_review" type="checkbox" />
+            <span>开启上传前人工审核（关闭后将全自动下载并投稿）</span>
+          </label>
+          <label class="field">
+            <span>审核倒计时（秒，0 = 永久手动等确认）</span>
+            <input id="s-review_timeout_seconds" type="number" class="input" min="0" max="3600" />
+          </label>
+          <label class="field">
+            <span>批量导入默认上限</span>
+            <input id="s-default_batch_limit" type="number" class="input" min="1" max="200" />
+          </label>
+          <label class="field">
+            <span>上传冷却间隔（分钟）</span>
+            <input id="s-upload_interval_minutes" type="number" class="input" min="1" max="120" />
+          </label>
+          <label class="field">
+            <span>冷却随机抖动（0 ~ 1）</span>
+            <input id="s-jitter_ratio" type="number" step="0.05" class="input" min="0" max="1" />
+          </label>
+          <label class="field">
+            <span>临时错误最大重试次数</span>
+            <input id="s-max_retries" type="number" class="input" min="0" max="10" />
+          </label>
+          <label class="field">
+            <span>下载超时（秒，默认 2700 = 45 分钟）</span>
+            <input id="s-download_timeout_seconds" type="number" class="input" min="60" max="14400" />
+          </label>
+          <label class="field check-field span-2">
+            <input id="s-auto_cleanup_files" type="checkbox" />
+            <span>上传成功后自动删除本地视频和封面（失败时保留文件用于免重下重试）</span>
+          </label>
+        </div>
+
+        <hr class="divider" />
+
+        <label class="field">
+          <span>自定义改写 Prompt（留空则使用内置高效单次合并 Prompt；支持 <code>{title}</code> <code>{description}</code> <code>{tags}</code>）</span>
+          <textarea id="s-rewrite_prompt" class="input textarea" rows="6" placeholder="留空即可，按需自定义"></textarea>
+        </label>
+
+        <div class="row justify-end mt-12">
+          <button type="submit" class="btn btn-primary">保存设置</button>
+        </div>
+      </form>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
