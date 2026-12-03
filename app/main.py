@@ -38,7 +38,7 @@ logger = logging.getLogger("bilisync")
 
 class EnqueueRequest(BaseModel):
     url: str = Field(..., min_length=4)
-    limit: int | None = Field(default=None, ge=1, le=200)
+    limit: int | None = Field(default=None, ge=0)
 
 
 class ReviewSubmitRequest(BaseModel):
@@ -141,7 +141,7 @@ def create_app(
     async def enqueue_task(req: EnqueueRequest) -> dict[str, Any]:
         url = req.url.strip()
         settings = db.get_settings()
-        limit = req.limit or settings["default_batch_limit"]
+        limit = req.limit if req.limit is not None else settings["default_batch_limit"]
         kind = classify_url(url)
 
         if kind in ("playlist", "channel"):

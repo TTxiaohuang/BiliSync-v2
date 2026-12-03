@@ -433,7 +433,7 @@
   async function loadSettings() {
     const s = await api("/api/settings");
     state.settings = s;
-    $("batch-limit").value = String(s.default_batch_limit || 20);
+    $("batch-limit").value = String(s.default_batch_limit ?? 0);
     for (const [k, v] of Object.entries(s)) {
       const el = $(`s-${k}`);
       if (!el) continue;
@@ -506,10 +506,12 @@
     btn.disabled = true;
     btn.textContent = "解析中...";
     try {
+      const rawLimit = $("batch-limit").value.trim();
+      const parsedLimit = rawLimit === "" ? 0 : Math.max(0, Number(rawLimit) || 0);
       const res = await api("/api/tasks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url, limit: Number($("batch-limit").value) || 20 }),
+        body: JSON.stringify({ url, limit: parsedLimit }),
       });
       $("url-input").value = "";
       toast(`已加入 ${res.added_count} 条，跳过重复 ${res.skipped_count} 条`);

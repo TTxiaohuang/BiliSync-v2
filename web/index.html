@@ -44,9 +44,9 @@
           autocomplete="off"
           required
         />
-        <label class="inline-field" title="导入播放列表或频道时的最大视频数">
+        <label class="inline-field" title="导入播放列表或频道时的最大视频数，0 或留空表示无上限">
           <span>批量上限</span>
-          <input id="batch-limit" type="number" class="input input-num" min="1" max="200" value="20" />
+          <input id="batch-limit" type="number" class="input input-num" min="0" placeholder="不限" value="0" />
         </label>
         <button type="submit" id="btn-enqueue" class="btn btn-primary">加入队列</button>
       </form>
@@ -157,8 +157,8 @@
             <input id="s-review_timeout_seconds" type="number" class="input" min="0" max="3600" />
           </label>
           <label class="field">
-            <span>批量导入默认上限</span>
-            <input id="s-default_batch_limit" type="number" class="input" min="1" max="200" />
+            <span>批量导入默认上限（0 = 无上限）</span>
+            <input id="s-default_batch_limit" type="number" class="input" min="0" />
           </label>
           <label class="field">
             <span>上传冷却间隔（分钟）</span>

@@ -122,7 +122,7 @@ def _clamp_settings(raw: dict[str, Any]) -> dict[str, Any]:
     merged["base_retry_delay"] = _int("base_retry_delay", 2, 300)
     merged["download_timeout_seconds"] = _int("download_timeout_seconds", 60, 14400)
     merged["auto_cleanup_files"] = bool(merged["auto_cleanup_files"])
-    merged["default_batch_limit"] = _int("default_batch_limit", 1, 200)
+    merged["default_batch_limit"] = _int("default_batch_limit", 0, 100000)
     for str_key in ("provider", "model_name", "api_key", "api_base_url", "proxy", "rewrite_prompt", "tid_prompt"):
         merged[str_key] = str(merged.get(str_key) or "").strip() if str_key != "rewrite_prompt" and str_key != "tid_prompt" else str(merged.get(str_key) or "")
     return merged

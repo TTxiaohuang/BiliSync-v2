@@ -22,17 +22,20 @@ def test_db_settings_and_clamping(tmp_path: Path):
     s = db.get_settings()
     assert s["require_review"] is True
     assert s["review_timeout_seconds"] == 60
+    assert s["default_batch_limit"] == 0
 
     updated = db.update_settings({
         "upload_interval_minutes": 999,
         "jitter_ratio": -5,
         "review_timeout_seconds": 0,
+        "default_batch_limit": 500,
         "require_review": False,
         "unknown_field": "ignored",
     })
     assert updated["upload_interval_minutes"] == 120
     assert updated["jitter_ratio"] == 0.0
     assert updated["review_timeout_seconds"] == 0
+    assert updated["default_batch_limit"] == 500
     assert updated["require_review"] is False
     assert "unknown_field" not in updated
 
@@ -136,3 +139,27 @@ def test_cookie_save_and_parse(tmp_path: Path):
     assert pairs["SAPISID"] == "val123"
     test_res = check_youtube_cookie(cdir)
     assert test_res["ok"] is True and test_res["state"] == "valid"
+
+
+def test_extract_batch_urls_unlimited_and_capped(monkeypatch):
+    import asyncio
+    import json
+    from app.core.cmd import CommandResult
+    from app.core.ytdlp import extract_batch_urls
+
+    captured_cmds: list[list[str]] = []
+
+    async def fake_run(cmd, **kw):
+        captured_cmds.append(cmd)
+        payload = {"entries": [{"id": f"v{i}", "title": f"Title {i}"} for i in range(5)]}
+        return CommandResult(0, json.dumps(payload).encode(), b"")
+
+    monkeypatch.setattr("app.core.ytdlp.run_command", fake_run)
+
+    res_all = asyncio.run(extract_batch_urls("https://www.youtube.com/playlist?list=PL1", limit=0))
+    assert len(res_all) == 5
+    assert "--playlist-end" not in captured_cmds[0]
+
+    res_two = asyncio.run(extract_batch_urls("https://www.youtube.com/playlist?list=PL1", limit=2))
+    assert len(res_two) == 2
+    assert "--playlist-end" in captured_cmds[1]

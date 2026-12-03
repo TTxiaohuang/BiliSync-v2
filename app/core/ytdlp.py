@@ -18,7 +18,7 @@ from app.core.cookies import cookie_path
 logger = logging.getLogger(__name__)
 
 META_TIMEOUT = 120
-BATCH_TIMEOUT = 180
+BATCH_TIMEOUT = 300
 VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".flv")
 COVER_EXTS = (".webp", ".jpg", ".jpeg", ".png")
 _SAFE_ID_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -232,25 +232,26 @@ async def extract_meta(
 async def extract_batch_urls(
     url: str,
     *,
-    limit: int = 20,
+    limit: int = 0,
     proxy: str = "",
     cookies_dir: Path = COOKIES_DIR,
 ) -> list[tuple[str, str]]:
-    """Extract up to `limit` (video_id_key, watch_url) pairs from a playlist or channel."""
+    """Extract (video_id_key, watch_url) pairs from a playlist or channel. limit=0 means unlimited."""
     target_url = url.strip()
     kind = classify_url(target_url)
     if kind == "channel" and "/@" in target_url and "/videos" not in target_url and "/shorts" not in target_url:
         target_url = target_url.rstrip("/") + "/videos"
 
-    cmd = build_ytdlp_cmd(
+    args = [
         "--flat-playlist",
         "--dump-single-json",
         "--skip-download",
-        "--playlist-end", str(max(1, limit)),
         "--extractor-args", "youtubetab:skip=authcheck",
-        url=target_url,
-        cookies_dir=cookies_dir,
-    )
+    ]
+    if limit and limit > 0:
+        args.extend(["--playlist-end", str(limit)])
+
+    cmd = build_ytdlp_cmd(*args, url=target_url, cookies_dir=cookies_dir)
     try:
         res = await run_command(cmd, env=_proxy_env(proxy), timeout=BATCH_TIMEOUT)
     except CommandTimeoutError as exc:
@@ -266,8 +267,9 @@ async def extract_batch_urls(
         raise RuntimeError(f"批量解析返回非法 JSON: {exc}") from exc
 
     entries = data.get("entries") if isinstance(data, dict) else []
+    selected_entries = (entries or [])[:limit] if (limit and limit > 0) else (entries or [])
     results: list[tuple[str, str]] = []
-    for entry in (entries or [])[:limit]:
+    for entry in selected_entries:
         if not isinstance(entry, dict):
             continue
         vid = _sanitize_id(str(entry.get("id") or ""))

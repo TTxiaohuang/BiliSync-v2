@@ -117,7 +117,7 @@ DEFAULT_SETTINGS: dict = {
     "base_retry_delay": 10,
     "download_timeout_seconds": 2700,
     "auto_cleanup_files": True,
-    "default_batch_limit": 20,
+    "default_batch_limit": 0,
     "rewrite_prompt": "",
     "tid_prompt": "",
 }
