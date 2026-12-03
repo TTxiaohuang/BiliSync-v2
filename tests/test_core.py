@@ -75,7 +75,9 @@ def test_db_enqueue_dedup_and_self_healing(tmp_path: Path):
 def test_ytdlp_url_classification_and_id_sanitization():
     assert classify_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ") == "single"
     assert classify_url("https://youtu.be/dQw4w9WgXcQ") == "single"
+    assert classify_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ") == "single"
     assert classify_url("https://www.youtube.com/playlist?list=PL12345") == "playlist"
+    assert classify_url("https://www.youtube.com/watch?v=66SUpE6BoDk&list=PLW5wOVk-AKkFPT7INlod1tg899BRHGhKK") == "playlist"
     assert classify_url("https://www.youtube.com/@mkbhd") == "channel"
     assert classify_url("https://www.youtube.com/channel/UC123") == "channel"
 

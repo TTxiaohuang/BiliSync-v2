@@ -31,7 +31,11 @@ def classify_url(url: str) -> str:
     qs = parse_qs(parsed.query)
     path = (parsed.path or "").lower()
 
-    if "list" in qs and ("/playlist" in path or "v" not in qs):
+    list_id = (qs.get("list") or [""])[0].strip()
+    # Any real YouTube playlist (including watch?v=...&list=PL...), excluding auto-generated Mix/Radio (RD...)
+    if list_id and not list_id.upper().startswith("RD"):
+        return "playlist"
+    if "/playlist" in path:
         return "playlist"
     if any(seg in path for seg in ("/@", "/channel/", "/c/", "/user/")):
         return "channel"
@@ -69,6 +73,19 @@ def normalized_video_key(url: str) -> str:
     if vid != "unknown":
         return f"youtube:{vid}"
     return (url or "").strip().rstrip("/")
+
+
+def _format_ytdlp_error(stderr_bytes: bytes, fallback: str) -> str:
+    text = stderr_bytes.decode(errors="replace").strip()
+    if not text:
+        return fallback
+    err_lines = [line.strip() for line in text.splitlines() if "ERROR:" in line]
+    if err_lines:
+        msg = err_lines[-1]
+        if "not made this video available in your country" in msg.lower():
+            return f"{msg}（当前代理/网络地区版权受限，请切换代理节点后重试）"
+        return msg[:400]
+    return text[-400:]
 
 
 def _proxy_env(proxy: str = "") -> dict[str, str] | None:
@@ -209,9 +226,8 @@ async def extract_meta(
     except CommandTimeoutError:
         return {"ok": False, "error": f"元数据提取超时（{META_TIMEOUT}秒），请检查网络或代理"}
 
-    stderr_tail = res.stderr.decode(errors="replace")[-500:]
     if res.returncode != 0:
-        return {"ok": False, "error": stderr_tail or f"yt-dlp 提取失败 (code={res.returncode})"}
+        return {"ok": False, "error": _format_ytdlp_error(res.stderr, f"yt-dlp 提取失败 (code={res.returncode})")}
     try:
         meta = json.loads(res.stdout.decode(errors="replace"))
     except json.JSONDecodeError as exc:
@@ -239,7 +255,11 @@ async def extract_batch_urls(
     """Extract (video_id_key, watch_url) pairs from a playlist or channel. limit=0 means unlimited."""
     target_url = url.strip()
     kind = classify_url(target_url)
-    if kind == "channel" and "/@" in target_url and "/videos" not in target_url and "/shorts" not in target_url:
+    if kind == "playlist":
+        list_id = (parse_qs(urlparse(target_url).query).get("list") or [""])[0].strip()
+        if list_id:
+            target_url = f"https://www.youtube.com/playlist?list={list_id}"
+    elif kind == "channel" and "/@" in target_url and "/videos" not in target_url and "/shorts" not in target_url:
         target_url = target_url.rstrip("/") + "/videos"
 
     args = [
@@ -257,9 +277,8 @@ async def extract_batch_urls(
     except CommandTimeoutError as exc:
         raise RuntimeError(f"批量链接解析超时（{BATCH_TIMEOUT}秒），请检查网络或代理") from exc
 
-    stderr_tail = res.stderr.decode(errors="replace")[-400:]
     if res.returncode != 0:
-        raise RuntimeError(stderr_tail or f"批量解析失败 (code={res.returncode})")
+        raise RuntimeError(_format_ytdlp_error(res.stderr, f"批量解析失败 (code={res.returncode})"))
 
     try:
         data = json.loads(res.stdout.decode(errors="replace") or "{}")
@@ -344,9 +363,8 @@ async def download_video(
     if res.cancelled:
         return {"ok": False, "cancelled": True, "error": "任务已取消"}
 
-    stderr_tail = res.stderr.decode(errors="replace")[-500:]
     if res.returncode != 0:
-        return {"ok": False, "error": stderr_tail or f"yt-dlp 下载失败 (code={res.returncode})"}
+        return {"ok": False, "error": _format_ytdlp_error(res.stderr, f"yt-dlp 下载失败 (code={res.returncode})")}
 
     final_video = find_existing_video(video_id, downloads_dir)
     if not final_video:
