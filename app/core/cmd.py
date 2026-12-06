@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
+import os
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
+
+from app.core.utils import maybe_await
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +25,29 @@ class CommandResult:
     cancelled: bool = False
 
 
+async def _kill_process_tree_windows(pid: int) -> None:
+    """Terminate an entire process tree on Windows so child ffmpeg/deno processes don't linger."""
+    try:
+        killer = await asyncio.create_subprocess_exec(
+            "taskkill", "/PID", str(pid), "/T", "/F",
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await asyncio.wait_for(killer.wait(), timeout=5.0)
+    except Exception as exc:
+        logger.debug("taskkill 清理进程树失败 (pid=%s): %s", pid, exc)
+
+
 async def _terminate_and_reap(process: asyncio.subprocess.Process) -> None:
+    pid = getattr(process, "pid", None)
+    if os.name == "nt" and pid and process.returncode is None:
+        await _kill_process_tree_windows(pid)
+        try:
+            await asyncio.wait_for(process.wait(), timeout=3.0)
+            return
+        except Exception:
+            pass
+
     try:
         process.terminate()
     except (ProcessLookupError, OSError):
@@ -85,19 +109,47 @@ async def run_command(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             env=env,
+            limit=1024 * 1024,
         )
-    except (NotImplementedError, OSError) as exc:
+    except NotImplementedError as exc:
         logger.warning("异步子进程不可用 (%s)，降级同步执行: %s", exc, command[0])
         return await asyncio.to_thread(run_command_sync, command, env=env, timeout=timeout)
 
     if on_line is None:
+        comm_task = asyncio.create_task(process.communicate())
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout)
-        except asyncio.TimeoutError as exc:
+            async with asyncio.timeout(timeout):
+                while not comm_task.done():
+                    if cancel_check and cancel_check():
+                        await _terminate_and_reap(process)
+                        comm_task.cancel()
+                        try:
+                            await comm_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                        return CommandResult(
+                            process.returncode if process.returncode is not None else -1,
+                            b"",
+                            b"",
+                            cancelled=True,
+                        )
+                    await asyncio.wait({comm_task}, timeout=0.5)
+                stdout, stderr = await comm_task
+        except TimeoutError as exc:
             await _terminate_and_reap(process)
+            comm_task.cancel()
+            try:
+                await comm_task
+            except (asyncio.CancelledError, Exception):
+                pass
             raise CommandTimeoutError(f"命令超时（{timeout}秒）: {command[0]}") from exc
         except asyncio.CancelledError:
             await _terminate_and_reap(process)
+            comm_task.cancel()
+            try:
+                await comm_task
+            except (asyncio.CancelledError, Exception):
+                pass
             raise
         return CommandResult(process.returncode or 0, stdout or b"", stderr or b"")
 
@@ -137,9 +189,7 @@ async def run_command(
                     break
                 chunks.append(line)
                 text = line.decode(errors="replace").rstrip("\r\n")
-                cb_ret = on_line(text)
-                if inspect.isawaitable(cb_ret):
-                    await cb_ret
+                await maybe_await(on_line, text)
             await process.wait()
             other_bytes = await other_task if other_task else b""
     except TimeoutError as exc:

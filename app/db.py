@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -11,13 +12,23 @@ from typing import Any
 from app.config import (
     ACTIVE_STATUSES,
     DB_PATH,
+    DEFAULT_FALLBACK_TID,
     DEFAULT_SETTINGS,
     HISTORY_STATUSES,
     RUNNING_STATUSES,
+    UPLOAD_LINE_OPTIONS,
+    YOUTUBE_QUALITY_OPTIONS,
+    validate_tid,
 )
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS runtime_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -62,7 +73,43 @@ CREATE INDEX IF NOT EXISTS idx_tasks_status_priority_id
 
 CREATE INDEX IF NOT EXISTS idx_tasks_video_id_status
     ON tasks(video_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_tasks_status_finished_id
+    ON tasks(status, finished_at, updated_at, id);
 """
+
+FTS5_SCHEMA_SQL = """
+CREATE VIRTUAL TABLE IF NOT EXISTS tasks_fts USING fts5(
+    review_title,
+    original_title,
+    video_id,
+    bvid,
+    error,
+    content='tasks',
+    content_rowid='id',
+    tokenize='trigram'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_ai AFTER INSERT ON tasks BEGIN
+    INSERT INTO tasks_fts(rowid, review_title, original_title, video_id, bvid, error)
+    VALUES (new.id, new.review_title, new.original_title, new.video_id, new.bvid, new.error);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_ad AFTER DELETE ON tasks BEGIN
+    INSERT INTO tasks_fts(tasks_fts, rowid, review_title, original_title, video_id, bvid, error)
+    VALUES ('delete', old.id, old.review_title, old.original_title, old.video_id, old.bvid, old.error);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_tasks_au
+AFTER UPDATE OF review_title, original_title, video_id, bvid, error ON tasks BEGIN
+    INSERT INTO tasks_fts(tasks_fts, rowid, review_title, original_title, video_id, bvid, error)
+    VALUES ('delete', old.id, old.review_title, old.original_title, old.video_id, old.bvid, old.error);
+    INSERT INTO tasks_fts(rowid, review_title, original_title, video_id, bvid, error)
+    VALUES (new.id, new.review_title, new.original_title, new.video_id, new.bvid, new.error);
+END;
+"""
+
+_COMPACT_QUEUE_TRIM_STATUSES = frozenset({"pending", "ready_to_download"})
 
 _TASK_COLUMNS = {
     "video_id", "url", "source_type", "status", "priority", "reviewed",
@@ -113,7 +160,7 @@ def _clamp_settings(raw: dict[str, Any]) -> dict[str, Any]:
             v = float(DEFAULT_SETTINGS[key])
         return round(max(lo, min(hi, v)), 2)
 
-    merged["fallback_tid"] = _int("fallback_tid", 1, 9999)
+    merged["fallback_tid"] = validate_tid(_int("fallback_tid", 1, 9999), DEFAULT_FALLBACK_TID)
     merged["require_review"] = bool(merged["require_review"])
     merged["review_timeout_seconds"] = _int("review_timeout_seconds", 0, 3600)
     merged["upload_interval_minutes"] = _int("upload_interval_minutes", 1, 120)
@@ -121,78 +168,188 @@ def _clamp_settings(raw: dict[str, Any]) -> dict[str, Any]:
     merged["max_retries"] = _int("max_retries", 0, 10)
     merged["base_retry_delay"] = _int("base_retry_delay", 2, 300)
     merged["download_timeout_seconds"] = _int("download_timeout_seconds", 60, 14400)
+    merged["auto_predownload"] = bool(merged["auto_predownload"])
     merged["auto_cleanup_files"] = bool(merged["auto_cleanup_files"])
+    merged["ramdisk_enabled"] = bool(merged["ramdisk_enabled"])
+    merged["ramdisk_max_video_mb"] = _int("ramdisk_max_video_mb", 128, 65536)
     merged["default_batch_limit"] = _int("default_batch_limit", 0, 100000)
-    for str_key in ("provider", "model_name", "api_key", "api_base_url", "proxy", "rewrite_prompt", "tid_prompt"):
-        merged[str_key] = str(merged.get(str_key) or "").strip() if str_key != "rewrite_prompt" and str_key != "tid_prompt" else str(merged.get(str_key) or "")
+    merged["pot_enabled"] = bool(merged["pot_enabled"])
+    cookie_mode = str(merged.get("youtube_cookie_mode") or "auto").strip().lower()
+    merged["youtube_cookie_mode"] = cookie_mode if cookie_mode in ("auto", "file_only", "none") else "auto"
+    yt_quality = str(merged.get("youtube_quality") or "best").strip().lower()
+    merged["youtube_quality"] = yt_quality if yt_quality in YOUTUBE_QUALITY_OPTIONS else "best"
+    upload_line = str(merged.get("bilibili_upload_line") or "auto").strip().lower()
+    merged["bilibili_upload_line"] = upload_line if upload_line in UPLOAD_LINE_OPTIONS else "auto"
+    for str_key in (
+        "provider", "model_name", "api_key", "api_base_url",
+        "proxy", "bilibili_proxy", "ai_proxy", "pot_base_url",
+        "ramdisk_path", "rewrite_prompt", "tid_prompt",
+    ):
+        merged[str_key] = (
+            str(merged.get(str_key) or "").strip()
+            if str_key not in ("rewrite_prompt", "tid_prompt")
+            else str(merged.get(str_key) or "")
+        )
+    if not merged["pot_base_url"]:
+        merged["pot_base_url"] = str(DEFAULT_SETTINGS["pot_base_url"])
     return merged
 
 
+_EXISTING_CHUNK_SIZE = 500
+_KV_TABLES = frozenset({"settings", "runtime_state"})
+
+
 class Database:
-    """Thin SQLite wrapper. Every method opens/commits cleanly with WAL mode."""
+    """Thin SQLite wrapper with reusable WAL connection and thread-safe transactions."""
 
     def __init__(self, path: Path | str = DB_PATH) -> None:
         self.path = Path(path)
+        self._lock = threading.RLock()
+        self._conn: sqlite3.Connection | None = None
+        self._settings_cache: dict[str, Any] | None = None
+        self._fts5_enabled: bool = False
+
+    def _ensure_conn(self) -> sqlite3.Connection:
+        if self._conn is not None:
+            return self._conn
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.path), timeout=30.0, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=30000")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        self._conn = conn
+        return conn
+
+    def close(self) -> None:
+        with self._lock:
+            self._settings_cache = None
+            if self._conn is not None:
+                try:
+                    self._conn.close()
+                except Exception:
+                    pass
+                self._conn = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @contextmanager
     def connect(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=30.0)
-        conn.row_factory = sqlite3.Row
-        try:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA foreign_keys=ON")
-            conn.execute("PRAGMA busy_timeout=30000")
-            yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        with self._lock:
+            conn = self._ensure_conn()
+            try:
+                yield conn
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
     def init(self) -> None:
         with self.connect() as conn:
             conn.executescript(SCHEMA_SQL)
+            try:
+                had_fts = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tasks_fts'"
+                ).fetchone() is not None
+                conn.executescript(FTS5_SCHEMA_SQL)
+                if not had_fts:
+                    conn.execute("INSERT INTO tasks_fts(tasks_fts) VALUES('rebuild')")
+                self._fts5_enabled = True
+            except sqlite3.OperationalError:
+                self._fts5_enabled = False
 
-    # ---------- settings ----------
+    # ---------- generic KV helpers ----------
 
-    def get_settings(self) -> dict[str, Any]:
+    def _kv_get_all(self, table: str) -> dict[str, Any]:
+        if table not in _KV_TABLES:
+            raise ValueError(f"Unsupported KV table: {table}")
         with self.connect() as conn:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+            rows = conn.execute(f"SELECT key, value FROM {table}").fetchall()
         loaded: dict[str, Any] = {}
         for row in rows:
             try:
                 loaded[row["key"]] = json.loads(row["value"])
             except json.JSONDecodeError:
                 loaded[row["key"]] = row["value"]
-        return _clamp_settings(loaded)
+        return loaded
 
-    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
-        current = self.get_settings()
-        filtered = {k: v for k, v in patch.items() if k in DEFAULT_SETTINGS}
-        merged = _clamp_settings({**current, **filtered})
+    def _kv_upsert(self, table: str, items: dict[str, Any]) -> None:
+        if table not in _KV_TABLES:
+            raise ValueError(f"Unsupported KV table: {table}")
+        if not items:
+            return
         ts = now_iso()
         with self.connect() as conn:
-            for key in filtered:
+            for key, val in items.items():
                 conn.execute(
-                    """
-                    INSERT INTO settings(key, value, updated_at)
+                    f"""
+                    INSERT INTO {table}(key, value, updated_at)
                     VALUES (?, ?, ?)
                     ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at
                     """,
-                    (key, json.dumps(merged[key], ensure_ascii=False), ts),
+                    (key, json.dumps(val, ensure_ascii=False), ts),
                 )
-        return merged
+
+    # ---------- settings ----------
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock:
+            if self._settings_cache is None:
+                self._settings_cache = _clamp_settings(self._kv_get_all("settings"))
+            return dict(self._settings_cache)
+
+    def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            current = self.get_settings()
+            filtered = {k: v for k, v in patch.items() if k in DEFAULT_SETTINGS}
+            merged = _clamp_settings({**current, **filtered})
+            self._kv_upsert("settings", {k: merged[k] for k in filtered})
+            self._settings_cache = dict(merged)
+            return merged
+
+    # ---------- runtime state ----------
+
+    def get_runtime_state(self) -> dict[str, Any]:
+        return self._kv_get_all("runtime_state")
+
+    def set_runtime_state(self, patch: dict[str, Any]) -> None:
+        self._kv_upsert("runtime_state", patch)
 
     # ---------- tasks ----------
 
     def reset_interrupted_tasks(self) -> int:
-        """Startup self-healing: return tasks stuck in running states back to pending."""
+        """Startup self-healing: return interrupted running tasks to their safe resumable stage."""
         ts = now_iso()
-        placeholders = ",".join("?" for _ in RUNNING_STATUSES)
+        total = 0
         with self.connect() as conn:
-            cur = conn.execute(
+            cur1 = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'ready_to_upload', updated_at = ?
+                WHERE status = 'uploading' AND reviewed = 1 AND video_path != ''
+                """,
+                (ts,),
+            )
+            total += cur1.rowcount
+
+            cur2 = conn.execute(
+                """
+                UPDATE tasks
+                SET status = 'ready_to_download', updated_at = ?
+                WHERE status IN ('downloading', 'uploading') AND reviewed = 1
+                """,
+                (ts,),
+            )
+            total += cur2.rowcount
+
+            placeholders = ",".join("?" for _ in RUNNING_STATUSES)
+            cur3 = conn.execute(
                 f"""
                 UPDATE tasks
                 SET status = 'pending', updated_at = ?
@@ -200,29 +357,40 @@ class Database:
                 """,
                 (ts, *RUNNING_STATUSES),
             )
-            return cur.rowcount
+            total += cur3.rowcount
+        return total
 
-    def existing_video_ids(self, video_ids: list[str]) -> set[str]:
+    def _existing_video_ids_in_conn(self, conn: sqlite3.Connection, video_ids: list[str]) -> set[str]:
         if not video_ids:
             return set()
         dedup_statuses = (*ACTIVE_STATUSES, "done")
         s_ph = ",".join("?" for _ in dedup_statuses)
-        v_ph = ",".join("?" for _ in video_ids)
-        with self.connect() as conn:
+        unique_ids = list(dict.fromkeys(video_ids))
+        found: set[str] = set()
+        for idx in range(0, len(unique_ids), _EXISTING_CHUNK_SIZE):
+            chunk = unique_ids[idx : idx + _EXISTING_CHUNK_SIZE]
+            v_ph = ",".join("?" for _ in chunk)
             rows = conn.execute(
                 f"SELECT DISTINCT video_id FROM tasks WHERE video_id IN ({v_ph}) AND status IN ({s_ph})",
-                (*video_ids, *dedup_statuses),
+                (*chunk, *dedup_statuses),
             ).fetchall()
-        return {row["video_id"] for row in rows}
+            found.update(row["video_id"] for row in rows)
+        return found
+
+    def existing_video_ids(self, video_ids: list[str]) -> set[str]:
+        if not video_ids:
+            return set()
+        with self.connect() as conn:
+            return self._existing_video_ids_in_conn(conn, video_ids)
 
     def enqueue_items(
         self,
         items: list[tuple[str, str]],
         *,
         source_type: str = "single",
-        fallback_tid: int = 171,
+        fallback_tid: int = DEFAULT_FALLBACK_TID,
     ) -> dict[str, list]:
-        """Insert (video_id, url) pairs, skipping duplicates already in queue or done."""
+        """Insert (video_id, url) pairs atomically, skipping duplicates already in queue or done."""
         unique_pairs: list[tuple[str, str]] = []
         seen_batch: set[str] = set()
         skipped: list[dict[str, str]] = []
@@ -233,11 +401,11 @@ class Database:
             seen_batch.add(vid)
             unique_pairs.append((vid, url))
 
-        already = self.existing_video_ids([vid for vid, _ in unique_pairs])
         added: list[dict[str, Any]] = []
         ts = now_iso()
 
         with self.connect() as conn:
+            already = self._existing_video_ids_in_conn(conn, [vid for vid, _ in unique_pairs])
             for vid, url in unique_pairs:
                 if vid in already:
                     skipped.append({"video_id": vid, "url": url, "reason": "already_exists"})
@@ -285,7 +453,7 @@ class Database:
                         rec.get("review_title") or rec.get("original_title") or "",
                         rec.get("review_description") or "",
                         json.dumps(rec.get("review_tags") or [], ensure_ascii=False),
-                        int(rec.get("review_tid") or 171),
+                        validate_tid(rec.get("review_tid"), DEFAULT_FALLBACK_TID),
                         rec.get("bvid") or "",
                         rec.get("created_at") or ts,
                         ts,
@@ -318,9 +486,34 @@ class Database:
             row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _row_to_task(row)
 
-    def next_runnable_task(self, current_iso: str | None = None) -> dict[str, Any] | None:
-        """Pick an awaiting_review task first (e.g. after restart), else next due pending task."""
+    def count_by_statuses(self, statuses: tuple[str, ...] | list[str]) -> int:
+        if not statuses:
+            return 0
+        ph = ",".join("?" for _ in statuses)
+        with self.connect() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM tasks WHERE status IN ({ph})",
+                tuple(statuses),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def next_task_for_status(self, status: str, current_iso: str | None = None) -> dict[str, Any] | None:
+        """Pick the highest-priority due task for a specific pipeline stage status."""
         now = current_iso or now_iso()
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status = ?
+                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
+                ORDER BY priority ASC, id ASC
+                LIMIT 1
+                """,
+                (status, now),
+            ).fetchone()
+        return _row_to_task(row)
+
+    def next_awaiting_review(self) -> dict[str, Any] | None:
         with self.connect() as conn:
             row = conn.execute(
                 """
@@ -330,22 +523,16 @@ class Database:
                 LIMIT 1
                 """
             ).fetchone()
-            if row is not None:
-                return _row_to_task(row)
-
-            row = conn.execute(
-                """
-                SELECT * FROM tasks
-                WHERE status = 'pending'
-                  AND (next_retry_at IS NULL OR next_retry_at <= ?)
-                ORDER BY priority ASC, id ASC
-                LIMIT 1
-                """,
-                (now,),
-            ).fetchone()
         return _row_to_task(row)
 
-    def list_queue(self) -> list[dict[str, Any]]:
+    def next_runnable_task(self, current_iso: str | None = None) -> dict[str, Any] | None:
+        """Legacy helper: pick awaiting_review first, else next due pending task."""
+        head = self.next_awaiting_review()
+        if head is not None:
+            return head
+        return self.next_task_for_status("pending", current_iso)
+
+    def list_queue(self, *, compact: bool = False) -> list[dict[str, Any]]:
         ph = ",".join("?" for _ in ACTIVE_STATUSES)
         with self.connect() as conn:
             rows = conn.execute(
@@ -354,62 +541,209 @@ class Database:
                 WHERE status IN ({ph})
                 ORDER BY
                     CASE status
-                        WHEN 'extracting' THEN 0
-                        WHEN 'rewriting' THEN 0
-                        WHEN 'awaiting_review' THEN 0
-                        WHEN 'downloading' THEN 0
                         WHEN 'uploading' THEN 0
-                        ELSE 1
+                        WHEN 'ready_to_upload' THEN 1
+                        WHEN 'downloading' THEN 2
+                        WHEN 'ready_to_download' THEN 3
+                        WHEN 'awaiting_review' THEN 4
+                        WHEN 'rewriting' THEN 5
+                        WHEN 'extracting' THEN 6
+                        ELSE 7
                     END ASC,
                     priority ASC,
                     id ASC
                 """,
                 ACTIVE_STATUSES,
             ).fetchall()
-        return [_row_to_task(r) for r in rows]
+        items = [_row_to_task(r) for r in rows]
+        if compact:
+            for item in items:
+                if item and item.get("status") in _COMPACT_QUEUE_TRIM_STATUSES:
+                    had_desc = bool(item.get("original_description") or item.get("review_description"))
+                    if had_desc:
+                        item["original_description"] = ""
+                        item["review_description"] = ""
+                        item["details_loaded"] = False
+        return items
 
-    def list_history(self, limit: int = 200, status_filter: str | None = None) -> list[dict[str, Any]]:
+    def _build_history_where(
+        self,
+        status_filter: str | None = None,
+        query: str | None = None,
+    ) -> tuple[str, list[Any]]:
         if status_filter in HISTORY_STATUSES:
             statuses = (status_filter,)
         else:
             statuses = HISTORY_STATUSES
         ph = ",".join("?" for _ in statuses)
+        params: list[Any] = list(statuses)
+        search_clause = ""
+        cleaned_q = (query or "").strip()
+        if cleaned_q:
+            if self._fts5_enabled and len(cleaned_q) >= 3:
+                fts_expr = '"' + cleaned_q.replace('"', '""') + '"'
+                search_clause = " AND id IN (SELECT rowid FROM tasks_fts WHERE tasks_fts MATCH ?)"
+                params.append(fts_expr)
+            else:
+                escaped = cleaned_q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                like = f"%{escaped}%"
+                search_clause = (
+                    " AND ("
+                    "review_title LIKE ? ESCAPE '\\' OR "
+                    "original_title LIKE ? ESCAPE '\\' OR "
+                    "video_id LIKE ? ESCAPE '\\' OR "
+                    "bvid LIKE ? ESCAPE '\\' OR "
+                    "error LIKE ? ESCAPE '\\'"
+                    ")"
+                )
+                params.extend([like, like, like, like, like])
+        return f"status IN ({ph}){search_clause}", params
+
+    def list_history_page(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        status_filter: str | None = None,
+        query: str | None = None,
+    ) -> tuple[list[dict[str, Any]], int]:
+        safe_limit = max(1, int(limit))
+        safe_offset = max(0, int(offset))
+        where_sql, params = self._build_history_where(status_filter=status_filter, query=query)
         with self.connect() as conn:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM tasks WHERE {where_sql}",
+                    tuple(params),
+                ).fetchone()[0]
+            )
             rows = conn.execute(
                 f"""
                 SELECT * FROM tasks
-                WHERE status IN ({ph})
+                WHERE {where_sql}
                 ORDER BY COALESCE(finished_at, updated_at) DESC, id DESC
-                LIMIT ?
+                LIMIT ? OFFSET ?
                 """,
-                (*statuses, limit),
+                tuple([*params, safe_limit, safe_offset]),
             ).fetchall()
-        return [_row_to_task(r) for r in rows]
+        return [_row_to_task(r) for r in rows], total
+
+    def get_history_counts(self) -> dict[str, int]:
+        """Return single-query aggregate counts for history statuses."""
+        ph = ",".join("?" for _ in HISTORY_STATUSES)
+        counts = {"all": 0, "done": 0, "failed": 0, "skipped": 0}
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT status, COUNT(*) AS cnt FROM tasks WHERE status IN ({ph}) GROUP BY status",
+                HISTORY_STATUSES,
+            ).fetchall()
+        for row in rows:
+            st = str(row["status"])
+            cnt = int(row["cnt"])
+            if st in counts:
+                counts[st] = cnt
+                counts["all"] += cnt
+        return counts
+
+    def list_history(
+        self,
+        limit: int = 200,
+        status_filter: str | None = None,
+        query: str | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        items, _ = self.list_history_page(
+            limit=limit,
+            offset=offset,
+            status_filter=status_filter,
+            query=query,
+        )
+        return items
 
     def pin_task(self, task_id: int) -> dict[str, Any] | None:
+        pinnable = ("pending", "awaiting_review", "ready_to_download")
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT MIN(priority) AS min_p FROM tasks WHERE status = 'pending'"
-            ).fetchone()
-            min_p = row["min_p"] if row and row["min_p"] is not None else 100
-            new_p = min(min_p - 1, 99)
-            conn.execute(
-                "UPDATE tasks SET priority = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
-                (new_p, now_iso(), task_id),
-            )
+            target = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if not target:
+                return None
+            st = target["status"]
+            if st in pinnable:
+                row = conn.execute(
+                    "SELECT MIN(priority) AS min_p FROM tasks WHERE status = ?",
+                    (st,),
+                ).fetchone()
+                min_p = row["min_p"] if row and row["min_p"] is not None else 100
+                new_p = min(min_p - 1, 99)
+                conn.execute(
+                    "UPDATE tasks SET priority = ?, updated_at = ? WHERE id = ? AND status = ?",
+                    (new_p, now_iso(), task_id, st),
+                )
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _row_to_task(updated)
 
-    def retry_task(self, task_id: int) -> dict[str, Any] | None:
-        return self.update_task(
-            task_id,
-            status="pending",
-            error="",
-            error_kind="",
-            next_retry_at=None,
-            finished_at=None,
-            retry_count=0,
-        )
+    def retry_task(self, task_id: int, *, re_review: bool = False) -> dict[str, Any] | None:
+        task = self.get_task(task_id)
+        if not task:
+            return None
+        if task["status"] not in ("failed", "skipped"):
+            raise ValueError(f"任务当前状态为 {task['status']}，仅失败或已跳过的任务支持重试")
+        updates: dict[str, Any] = {
+            "status": "pending",
+            "error": "",
+            "error_kind": "",
+            "next_retry_at": None,
+            "finished_at": None,
+            "retry_count": 0,
+        }
+        if re_review:
+            updates["reviewed"] = False
+            if task.get("review_title"):
+                updates["status"] = "awaiting_review"
+        elif task.get("reviewed"):
+            # Skip metadata/AI/review; download stage will smart-skip if valid video+cover already exist.
+            updates["status"] = "ready_to_download"
+        return self.update_task(task_id, **updates)
+
+    def batch_retry_tasks(
+        self,
+        task_ids: list[int],
+        *,
+        re_review: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Reset multiple failed/skipped tasks in a single atomic SQLite transaction."""
+        unique_ids = list(dict.fromkeys(int(i) for i in task_ids))
+        if not unique_ids:
+            return []
+        ts = now_iso()
+        updated_tasks: list[dict[str, Any]] = []
+        with self.connect() as conn:
+            for tid in unique_ids:
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if not row:
+                    continue
+                task = _row_to_task(row)
+                if not task or task["status"] not in ("failed", "skipped"):
+                    continue
+                next_status = "pending"
+                next_reviewed = 1 if task.get("reviewed") else 0
+                if re_review:
+                    next_reviewed = 0
+                    if task.get("review_title"):
+                        next_status = "awaiting_review"
+                elif task.get("reviewed"):
+                    next_status = "ready_to_download"
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, reviewed = ?, error = '', error_kind = '',
+                        next_retry_at = NULL, finished_at = NULL, retry_count = 0, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (next_status, next_reviewed, ts, tid),
+                )
+                refreshed = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+                if refreshed:
+                    updated_tasks.append(_row_to_task(refreshed))
+        return updated_tasks
 
     def delete_task(self, task_id: int) -> bool:
         with self.connect() as conn:
