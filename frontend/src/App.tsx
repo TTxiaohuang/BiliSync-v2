@@ -55,16 +55,16 @@ export function App() {
   useReviewAttention(headReviewId, headReviewTitle, activeTab, focusQueue);
 
   useEffect(() => {
-    let cleanupSSE: (() => void) | undefined;
-    boot()
-      .catch((err) => {
+    let disposed = false;
+    const cleanupSSE = connectSSE();
+    boot().catch((err) => {
+      if (!disposed) {
         toast.error(`初始化失败：${err instanceof Error ? err.message : String(err)}`);
-      })
-      .finally(() => {
-        cleanupSSE = connectSSE();
-      });
+      }
+    });
     return () => {
-      cleanupSSE?.();
+      disposed = true;
+      cleanupSSE();
     };
   }, [boot, connectSSE]);
 
@@ -140,7 +140,8 @@ export function App() {
       </div>
 
       <Toaster
-        position="bottom-right"
+        position="top-center"
+        offset={12}
         richColors
         theme={theme === "system" ? "system" : theme}
       />

@@ -508,7 +508,7 @@ class QueueWorker:
             raise ValueError(f"任务当前状态为 {task['status']}，仅待处理或待下载任务支持手动预下载")
 
         if task["status"] == "pending" and task["video_path"]:
-            if Path(task["video_path"]).is_file():
+            if self._has_valid_cached_media(task["video_path"], deep=False):
                 return {
                     "ok": True,
                     "queued": False,
@@ -809,6 +809,79 @@ class QueueWorker:
     def _is_in_cooldown(self) -> bool:
         return bool(self.cooldown_until and self.cooldown_until > datetime.now())
 
+    @staticmethod
+    def _has_valid_cached_media(raw_path: str | None, *, deep: bool = False) -> bool:
+        """Check whether a cached video path and its matching cover file exist on disk."""
+        cleaned = (raw_path or "").strip()
+        if not cleaned:
+            return False
+        try:
+            vpath = Path(cleaned)
+            if deep:
+                return bool(is_valid_video(vpath) and find_cover_for_video(vpath))
+            return bool(vpath.is_file() and vpath.stat().st_size > 0 and find_cover_for_video(vpath))
+        except OSError:
+            return False
+
+    def reconcile_missing_cached_media(self, *, deep: bool = True) -> dict[str, int]:
+        """Verify cached media files on startup and demote or clear tasks whose files vanished."""
+        requeued = 0
+        cleared = 0
+        for task in self.db.list_active_cached_media_tasks():
+            if not task:
+                continue
+            task_id = task["id"]
+            if self.is_task_running(task_id):
+                continue
+            raw_path = str(task.get("video_path") or "")
+            if self._has_valid_cached_media(raw_path, deep=deep):
+                continue
+            if task["status"] == "ready_to_upload":
+                next_status = "ready_to_download" if task.get("reviewed") else "pending"
+                if self.db.demote_ready_to_upload_if_unchanged(
+                    task_id,
+                    expected_video_path=raw_path,
+                    next_status=next_status,
+                ):
+                    logger.warning(
+                        "任务 #%d 缓存视频或封面已丢失（%s），已退回 %s",
+                        task_id,
+                        raw_path or "空路径",
+                        next_status,
+                    )
+                    requeued += 1
+            elif raw_path:
+                self.db.update_task(task_id, video_path="")
+                logger.info("任务 #%d 失效预下载路径已清理（%s）", task_id, raw_path)
+                cleared += 1
+        return {"requeued": requeued, "cleared": cleared, "total": requeued + cleared}
+
+    def _reconcile_ready_to_upload_files(self) -> int:
+        """Fast runtime check ensuring buffered ready_to_upload files are still present on disk."""
+        requeued = 0
+        for task in self.db.list_by_statuses(("ready_to_upload",)):
+            if not task:
+                continue
+            task_id = task["id"]
+            if self.is_task_running(task_id):
+                continue
+            raw_path = str(task.get("video_path") or "")
+            if self._has_valid_cached_media(raw_path, deep=False):
+                continue
+            next_status = "ready_to_download" if task.get("reviewed") else "pending"
+            if self.db.demote_ready_to_upload_if_unchanged(
+                task_id,
+                expected_video_path=raw_path,
+                next_status=next_status,
+            ):
+                logger.warning(
+                    "任务 #%d 预下载缓存文件已丢失（%s），自动退回待下载队列",
+                    task_id,
+                    raw_path or "空路径",
+                )
+                requeued += 1
+        return requeued
+
     def _pop_next_manual_predownload(self) -> dict[str, Any] | None:
         """Pick the earliest manually requested task currently eligible to download."""
         remaining: list[int] = []
@@ -835,7 +908,9 @@ class QueueWorker:
                 # Keep queued so it downloads immediately once approved -> ready_to_download.
                 remaining.append(tid)
                 continue
-            if task["status"] == "pending" and task["video_path"] and Path(task["video_path"]).is_file():
+            if task["status"] == "pending" and task["video_path"] and self._has_valid_cached_media(
+                task["video_path"], deep=False
+            ):
                 dirty = True
                 continue
             picked = task
@@ -855,6 +930,11 @@ class QueueWorker:
         settings = self.db.get_settings()
         auto_predownload = bool(settings.get("auto_predownload", True))
         buffered = self.db.count_by_statuses(("ready_to_upload",))
+        if buffered > 0:
+            requeued = await asyncio.to_thread(self._reconcile_ready_to_upload_files)
+            if requeued > 0:
+                buffered = self.db.count_by_statuses(("ready_to_upload",))
+                self.publish("refresh", {})
 
         if auto_predownload:
             if buffered >= PREDOWNLOAD_BUFFER:
@@ -928,11 +1008,10 @@ class QueueWorker:
             task = self.db.get_task(task_id) or task
             is_pre_review = not bool(task["reviewed"])
             retry_status = "pending" if is_pre_review else "ready_to_download"
-            existing_vpath = Path(task["video_path"]) if task["video_path"] else None
-            valid_local = bool(
-                existing_vpath
-                and await asyncio.to_thread(is_valid_video, existing_vpath)
-                and find_cover_for_video(existing_vpath)
+            valid_local = await asyncio.to_thread(
+                self._has_valid_cached_media,
+                task["video_path"],
+                deep=True,
             )
             if not valid_local:
                 self.db.update_task(task_id, status="downloading", error="", error_kind="")
@@ -1106,8 +1185,7 @@ class QueueWorker:
         self._cancelled_ids.discard(task_id)
         try:
             task = self.db.get_task(task_id) or task
-            vpath = Path(task["video_path"]) if task["video_path"] else None
-            if not (vpath and await asyncio.to_thread(is_valid_video, vpath) and find_cover_for_video(vpath)):
+            if not await asyncio.to_thread(self._has_valid_cached_media, task["video_path"], deep=True):
                 logger.warning("任务 #%d 本地缓存视频或封面已丢失，退回待下载队列", task_id)
                 self.db.update_task(task_id, status="ready_to_download", video_path="")
                 self._download_wake.set()

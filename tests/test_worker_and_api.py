@@ -1357,4 +1357,136 @@ def test_api_check_ramdisk_endpoint(tmp_path: Path):
         assert s["ramdisk_max_video_mb"] == 1536
 
 
+def test_startup_reconciles_missing_ramdisk_media_and_keeps_valid_local_media(tmp_path: Path, monkeypatch):
+    db_path = tmp_path / "startup_reconcile.db"
+    dl_dir = tmp_path / "downloads"
+    ram_dir = tmp_path / "ramdisk"
+
+    db = Database(db_path)
+    db.init()
+    added = db.enqueue_items([
+        ("youtube:lost1", "https://youtu.be/lost1"),
+        ("youtube:lost2", "https://youtu.be/lost2"),
+        ("youtube:kept3", "https://youtu.be/kept3"),
+        ("youtube:lost4", "https://youtu.be/lost4"),
+        ("youtube:nocov5", "https://youtu.be/nocov5"),
+    ])["added"]
+    t_ready_lost = added[0]["id"]
+    t_uploading_lost = added[1]["id"]
+    t_ready_ok = added[2]["id"]
+    t_pending_lost = added[3]["id"]
+    t_ready_no_cover = added[4]["id"]
+
+    valid_vpath = _make_media(dl_dir, "kept3")
+    dl_dir.mkdir(parents=True, exist_ok=True)
+    no_cover_vpath = dl_dir / "nocov5.mp4"
+    no_cover_vpath.write_bytes(b"video-without-cover")
+
+    db.update_task(
+        t_ready_lost,
+        status="ready_to_upload",
+        reviewed=True,
+        review_title="Lost1",
+        video_path=str(ram_dir / "lost1.mp4"),
+    )
+    db.update_task(
+        t_uploading_lost,
+        status="uploading",
+        reviewed=True,
+        review_title="Lost2",
+        video_path=str(ram_dir / "lost2.mp4"),
+    )
+    db.update_task(
+        t_ready_ok,
+        status="ready_to_upload",
+        reviewed=True,
+        review_title="Kept3",
+        video_path=str(valid_vpath),
+    )
+    db.update_task(
+        t_pending_lost,
+        status="pending",
+        reviewed=False,
+        video_path=str(ram_dir / "lost4.mp4"),
+    )
+    db.update_task(
+        t_ready_no_cover,
+        status="ready_to_upload",
+        reviewed=True,
+        review_title="NoCov5",
+        video_path=str(no_cover_vpath),
+    )
+    db.close()
+
+    monkeypatch.setattr("app.worker.is_valid_video", lambda p: p.is_file() and p.stat().st_size > 0)
+
+    app = create_app(
+        db_path=db_path,
+        downloads_dir=dl_dir,
+        cookies_dir=tmp_path / "cookies",
+        start_worker=False,
+    )
+    with TestClient(app) as client:
+        state = client.get("/api/state").json()
+        by_id = {item["id"]: item for item in state["queue"]}
+
+        assert by_id[t_ready_lost]["status"] == "ready_to_download"
+        assert by_id[t_ready_lost]["video_path"] == ""
+
+        assert by_id[t_uploading_lost]["status"] == "ready_to_download"
+        assert by_id[t_uploading_lost]["video_path"] == ""
+
+        assert by_id[t_ready_no_cover]["status"] == "ready_to_download"
+        assert by_id[t_ready_no_cover]["video_path"] == ""
+
+        assert by_id[t_ready_ok]["status"] == "ready_to_upload"
+        assert by_id[t_ready_ok]["video_path"] == str(valid_vpath)
+
+        assert by_id[t_pending_lost]["status"] == "pending"
+        assert by_id[t_pending_lost]["video_path"] == ""
+
+
+def test_download_step_reconciles_missing_ready_to_upload_during_cooldown(tmp_path: Path, monkeypatch):
+    from datetime import datetime, timedelta
+
+    db = Database(tmp_path / "runtime_reconcile.db")
+    db.init()
+    db.update_settings({"require_review": False, "auto_predownload": True})
+    dl_dir = tmp_path / "downloads"
+    ram_dir = tmp_path / "ramdisk"
+    worker = QueueWorker(db, downloads_dir=dl_dir, cookies_dir=tmp_path / "cookies")
+    worker.cooldown_until = datetime.now() + timedelta(minutes=5)
+
+    task = db.enqueue_items([("youtube:gone1", "https://youtu.be/gone1")])["added"][0]
+    tid = task["id"]
+    db.update_task(
+        tid,
+        status="ready_to_upload",
+        reviewed=True,
+        original_title="Gone1",
+        review_title="Gone1",
+        video_path=str(ram_dir / "gone1.mp4"),
+    )
+
+    download_calls = 0
+
+    async def fake_download(url, *, downloads_dir, **kw):
+        nonlocal download_calls
+        download_calls += 1
+        v = _make_media(Path(downloads_dir), "gone1")
+        return {"ok": True, "video_path": str(v), "video_id": "gone1", "skipped": False}
+
+    monkeypatch.setattr("app.worker.download_video", fake_download)
+    monkeypatch.setattr("app.worker.is_valid_video", lambda p: p.is_file() and p.stat().st_size > 0)
+
+    asyncio.run(worker._download_step())
+
+    assert download_calls == 1
+    refreshed = db.get_task(tid)
+    assert refreshed is not None
+    assert refreshed["status"] == "ready_to_upload"
+    assert Path(refreshed["video_path"]).is_file()
+    db.close()
+
+
 

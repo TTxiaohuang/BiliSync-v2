@@ -165,10 +165,12 @@ export function createSharedSSE(callbacks: SharedSSECallbacks): () => void {
       window.clearTimeout(electTimer);
       electTimer = null;
     }
+    const wasConnected = connected;
+    connected = leaderConnected;
     leaderId = newLeaderId;
     lastLeaderSeen = Date.now();
     startWatchdog();
-    if (leaderConnected) {
+    if (leaderConnected && !wasConnected) {
       callbacks.onOpen();
     }
     if (stateSnapshot) {
@@ -219,7 +221,13 @@ export function createSharedSSE(callbacks: SharedSSECallbacks): () => void {
             leaderId = msg.from;
             lastLeaderSeen = Date.now();
             startWatchdog();
-            if (msg.connected) callbacks.onOpen();
+            if (msg.connected && !connected) {
+              connected = true;
+              callbacks.onOpen();
+            } else if (!msg.connected && connected) {
+              connected = false;
+              callbacks.onError();
+            }
           }
         }
         break;
@@ -232,12 +240,14 @@ export function createSharedSSE(callbacks: SharedSSECallbacks): () => void {
       case "SSE_OPEN":
         if (!isLeader) {
           lastLeaderSeen = Date.now();
+          connected = true;
           callbacks.onOpen();
         }
         break;
       case "SSE_ERROR":
         if (!isLeader) {
           lastLeaderSeen = Date.now();
+          connected = false;
           callbacks.onError();
         }
         break;

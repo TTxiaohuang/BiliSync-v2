@@ -403,9 +403,9 @@ export const TaskStreamSidebar = memo(function TaskStreamSidebar({
   const [busyTaskId, setBusyTaskId] = useState<number | null>(null);
   const [waitingRenderLimit, setWaitingRenderLimit] = useState(WAITING_PAGE_STEP);
   const waitingSentinelRef = useRef<HTMLDivElement>(null);
-  const [collapsed, setCollapsed] = useState<Record<"review" | "pipeline" | "waiting", boolean>>({
-    review: false,
+  const [collapsed, setCollapsed] = useState<Record<"pipeline" | "review" | "waiting", boolean>>({
     pipeline: false,
+    review: false,
     waiting: false,
   });
 
@@ -588,14 +588,14 @@ export const TaskStreamSidebar = memo(function TaskStreamSidebar({
     }
   }, [loadState]);
 
-  const toggleGroup = (key: "review" | "pipeline" | "waiting") => {
+  const toggleGroup = (key: "pipeline" | "review" | "waiting") => {
     setCollapsed((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const tabs: Array<{ id: QueueFilter; label: string; count: number; highlight?: boolean }> = [
     { id: "all", label: "全部", count: totalCount },
-    { id: "review", label: "待审", count: reviewTasks.length, highlight: reviewTasks.length > 0 },
     { id: "pipeline", label: "执行", count: pipelineTasks.length },
+    { id: "review", label: "待审", count: reviewTasks.length, highlight: reviewTasks.length > 0 },
     { id: "waiting", label: "排队", count: waitingTasks.length },
   ];
 
@@ -720,47 +720,7 @@ export const TaskStreamSidebar = memo(function TaskStreamSidebar({
           </div>
         ) : (
           <>
-            {/* Group 1: Awaiting Review */}
-            {filteredReview.length > 0 && (
-              <section className="space-y-1">
-                {filter === "all" && (
-                  <button
-                    type="button"
-                    onClick={() => toggleGroup("review")}
-                    className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] font-semibold text-primary hover:bg-primary/[0.06] cursor-pointer"
-                  >
-                    <span className="inline-flex items-center gap-1.5">
-                      {collapsed.review ? (
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5" />
-                      )}
-                      <UserCheck className="h-3.5 w-3.5" />
-                      <span>待人工审核</span>
-                    </span>
-                    <span className="num-tabular rounded-full bg-primary/14 px-1.5 py-0 text-[10px] font-bold">
-                      {filteredReview.length}
-                    </span>
-                  </button>
-                )}
-
-                {(!collapsed.review || filter !== "all") && (
-                  <div className="space-y-1">
-                    {filteredReview.map((task, idx) => (
-                      <ReviewTaskRow
-                        key={task.id}
-                        task={task}
-                        idx={idx}
-                        isSelected={selectedTaskId === task.id}
-                        onSelect={onSelectTask}
-                      />
-                    ))}
-                  </div>
-                )}
-              </section>
-            )}
-
-            {/* Group 2: Active Pipeline Tasks */}
+            {/* Group 1: Active Pipeline Tasks */}
             {filteredPipeline.length > 0 && (
               <section className="space-y-1">
                 {filter === "all" && (
@@ -793,6 +753,46 @@ export const TaskStreamSidebar = memo(function TaskStreamSidebar({
                         isSelected={selectedTaskId === task.id}
                         onSelect={onSelectTask}
                         onCancel={handleCancelPipeline}
+                      />
+                    ))}
+                  </div>
+                )}
+              </section>
+            )}
+
+            {/* Group 2: Awaiting Review */}
+            {filteredReview.length > 0 && (
+              <section className="space-y-1">
+                {filter === "all" && (
+                  <button
+                    type="button"
+                    onClick={() => toggleGroup("review")}
+                    className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] font-semibold text-primary hover:bg-primary/[0.06] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      {collapsed.review ? (
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                      <UserCheck className="h-3.5 w-3.5" />
+                      <span>待人工审核</span>
+                    </span>
+                    <span className="num-tabular rounded-full bg-primary/14 px-1.5 py-0 text-[10px] font-bold">
+                      {filteredReview.length}
+                    </span>
+                  </button>
+                )}
+
+                {(!collapsed.review || filter !== "all") && (
+                  <div className="space-y-1">
+                    {filteredReview.map((task, idx) => (
+                      <ReviewTaskRow
+                        key={task.id}
+                        task={task}
+                        idx={idx}
+                        isSelected={selectedTaskId === task.id}
+                        onSelect={onSelectTask}
                       />
                     ))}
                   </div>

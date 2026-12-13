@@ -21,7 +21,6 @@ export function QueueTab() {
 
   const [filter, setFilter] = useState<QueueFilter>("all");
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
-  const prevReviewCountRef = useRef(0);
   const wasReviewingIdRef = useRef<number | null>(null);
 
   const reviewTasks = useMemo(
@@ -42,18 +41,26 @@ export function QueueTab() {
 
   // Keep selectedTaskId valid and smoothly advance through reviews
   useEffect(() => {
-    const prevReviewCount = prevReviewCountRef.current;
-    prevReviewCountRef.current = reviewTasks.length;
-
     const currentTask =
       selectedTaskId !== null ? queue.find((t) => t.id === selectedTaskId) : undefined;
 
     if (!currentTask) {
+      if (wasReviewingIdRef.current !== null && reviewTasks.length > 0) {
+        const nextReviewId =
+          activeReviewId && reviewTasks.some((t) => t.id === activeReviewId)
+            ? activeReviewId
+            : reviewTasks[0].id;
+        setSelectedTaskId(nextReviewId);
+        setActiveReviewId(nextReviewId);
+        wasReviewingIdRef.current = nextReviewId;
+        return;
+      }
+
       const nextId =
+        pipelineTasks[0]?.id ??
         (activeReviewId && reviewTasks.some((t) => t.id === activeReviewId)
           ? activeReviewId
           : reviewTasks[0]?.id) ??
-        pipelineTasks[0]?.id ??
         waitingTasks[0]?.id ??
         null;
       setSelectedTaskId(nextId);
@@ -78,15 +85,6 @@ export function QueueTab() {
         return;
       }
       wasReviewingIdRef.current = null;
-      return;
-    }
-
-    // When transitioning from 0 reviews to >0 reviews while viewing a passive pending item
-    if (prevReviewCount === 0 && reviewTasks.length > 0 && currentTask.status === "pending") {
-      const nextReviewId = reviewTasks[0].id;
-      setSelectedTaskId(nextReviewId);
-      setActiveReviewId(nextReviewId);
-      wasReviewingIdRef.current = nextReviewId;
     }
   }, [queue, reviewTasks, pipelineTasks, waitingTasks, selectedTaskId, activeReviewId, setActiveReviewId]);
 
@@ -130,7 +128,7 @@ export function QueueTab() {
       const found = queue.find((t) => t.id === selectedTaskId);
       if (found) return found;
     }
-    return reviewTasks[0] ?? pipelineTasks[0] ?? waitingTasks[0] ?? null;
+    return pipelineTasks[0] ?? reviewTasks[0] ?? waitingTasks[0] ?? null;
   }, [queue, selectedTaskId, reviewTasks, pipelineTasks, waitingTasks]);
 
   const isReviewingSelected = selectedTask?.status === "awaiting_review";

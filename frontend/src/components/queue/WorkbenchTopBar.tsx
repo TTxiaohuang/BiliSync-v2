@@ -116,16 +116,13 @@ const PipelineStatusBar = memo(function PipelineStatusBar({
   const inCooldown = !worker.paused && worker.cooldown_remaining > 0 && !activeUpload;
 
   let statusLabel = "就绪";
-  let statusVariant: "ok" | "warn" | "danger" | "cyan" = "ok";
+  let statusVariant: "ok" | "danger" | "cyan" = "ok";
   if (sseDisconnected) {
     statusLabel = "断开";
     statusVariant = "danger";
   } else if (worker.paused) {
     statusLabel = "已暂停";
     statusVariant = "danger";
-  } else if (worker.cooldown_remaining > 0) {
-    statusLabel = `冷却 ${formatDuration(worker.cooldown_remaining)}`;
-    statusVariant = "warn";
   } else if (worker.current_task_id || preprocessCount > 0 || activeDownload || activeUpload) {
     statusLabel = "运行中";
     statusVariant = "cyan";
@@ -285,7 +282,7 @@ const PipelineStatusBar = memo(function PipelineStatusBar({
         <Badge
           variant={statusVariant}
           dot
-          pulse={statusVariant === "cyan" || statusVariant === "warn"}
+          pulse={statusVariant === "cyan"}
           className="num-tabular h-7 px-2 text-[11px]"
         >
           {statusLabel}

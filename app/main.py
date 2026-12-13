@@ -223,6 +223,13 @@ def create_app(
         recovered = db.reset_interrupted_tasks()
         if recovered:
             logger.info("启动自愈：已复位 %d 个中断中的任务", recovered)
+        reconciled = await asyncio.to_thread(worker.reconcile_missing_cached_media)
+        if reconciled["total"]:
+            logger.info(
+                "启动自愈：已退回 %d 个缓存丢失的待上传任务，并清理 %d 条失效预下载路径",
+                reconciled["requeued"],
+                reconciled["cleared"],
+            )
         pot_start_task: asyncio.Task | None = None
         if start_worker:
             init_settings = db.get_settings()

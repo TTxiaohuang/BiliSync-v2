@@ -497,6 +497,53 @@ class Database:
             ).fetchone()
         return int(row["cnt"]) if row else 0
 
+    def list_by_statuses(self, statuses: tuple[str, ...] | list[str]) -> list[dict[str, Any]]:
+        """List tasks matching any of the given statuses ordered by priority and id."""
+        if not statuses:
+            return []
+        ph = ",".join("?" for _ in statuses)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM tasks WHERE status IN ({ph}) ORDER BY priority ASC, id ASC",
+                tuple(statuses),
+            ).fetchall()
+        return [_row_to_task(r) for r in rows]
+
+    def list_active_cached_media_tasks(self) -> list[dict[str, Any]]:
+        """List active tasks that are ready_to_upload or hold a non-empty cached video_path."""
+        ph = ",".join("?" for _ in ACTIVE_STATUSES)
+        with self.connect() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT * FROM tasks
+                WHERE status IN ({ph})
+                  AND (status = 'ready_to_upload' OR video_path != '')
+                ORDER BY priority ASC, id ASC
+                """,
+                ACTIVE_STATUSES,
+            ).fetchall()
+        return [_row_to_task(r) for r in rows]
+
+    def demote_ready_to_upload_if_unchanged(
+        self,
+        task_id: int,
+        *,
+        expected_video_path: str,
+        next_status: str,
+    ) -> bool:
+        """Atomically demote a ready_to_upload task and clear video_path if unchanged."""
+        ts = now_iso()
+        with self.connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, video_path = '', updated_at = ?
+                WHERE id = ? AND status = 'ready_to_upload' AND video_path = ?
+                """,
+                (next_status, ts, task_id, expected_video_path),
+            )
+        return cur.rowcount > 0
+
     def next_task_for_status(self, status: str, current_iso: str | None = None) -> dict[str, Any] | None:
         """Pick the highest-priority due task for a specific pipeline stage status."""
         now = current_iso or now_iso()

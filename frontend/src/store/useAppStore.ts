@@ -84,6 +84,55 @@ let stateReqSeq = 0;
 let historyReqSeq = 0;
 let sseCleanup: (() => void) | null = null;
 const detailFetchInflight = new Set<number>();
+const DESYNC_REFRESH_COOLDOWN_MS = 1500;
+
+function isQueueOutOfSyncWithWorker(queue: TaskItem[], worker: WorkerSnapshot): boolean {
+  const byId = new Map<number, TaskItem>();
+  for (const t of queue) {
+    byId.set(t.id, t);
+  }
+
+  const dlId = worker.stages?.download;
+  if (dlId !== null && dlId !== undefined) {
+    const t = byId.get(dlId);
+    const progStage = worker.progress_by_task?.[String(dlId)]?.stage;
+    if (!t || (progStage === "downloading" && t.status !== "downloading")) {
+      return true;
+    }
+  }
+
+  const upId = worker.stages?.upload;
+  if (upId !== null && upId !== undefined) {
+    const t = byId.get(upId);
+    const progStage = worker.progress_by_task?.[String(upId)]?.stage;
+    if (!t || (progStage === "uploading" && t.status !== "uploading")) {
+      return true;
+    }
+  }
+
+  const preId = worker.stages?.preprocess;
+  if (preId !== null && preId !== undefined) {
+    const t = byId.get(preId);
+    const progStage = worker.progress_by_task?.[String(preId)]?.stage;
+    if (
+      !t ||
+      (progStage === "extracting" && t.status !== "extracting") ||
+      (progStage === "rewriting" && t.status !== "rewriting")
+    ) {
+      return true;
+    }
+  }
+
+  for (const t of queue) {
+    if (t.status === "downloading" && worker.stages?.download !== t.id) return true;
+    if (t.status === "uploading" && worker.stages?.upload !== t.id) return true;
+    if ((t.status === "extracting" || t.status === "rewriting") && worker.stages?.preprocess !== t.id) {
+      return true;
+    }
+  }
+
+  return false;
+}
 
 interface AppStore {
   booted: boolean;
@@ -447,6 +496,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       sseCleanup = null;
     }
     let openedOnce = false;
+    let lastDesyncSyncAt = 0;
     let refreshTimer: number | null = null;
     let logFlushTimer: number | null = null;
     let pendingLogs: LogEntry[] = [];
@@ -486,11 +536,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         if (openedOnce || !get().settings) {
           get().loadSettings().catch(() => {});
         }
-        if (openedOnce) {
-          get().loadState().catch(() => {});
-          if (get().activeTab === "history") {
-            get().loadHistory().catch(() => {});
-          }
+        scheduleRefresh();
+        if (openedOnce && get().activeTab === "history") {
+          get().loadHistory().catch(() => {});
         }
         openedOnce = true;
       },
@@ -499,6 +547,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
       },
       onState: (worker) => {
         set({ worker });
+        if ((get().booted || get().queue.length > 0) && isQueueOutOfSyncWithWorker(get().queue, worker)) {
+          const now = Date.now();
+          if (now - lastDesyncSyncAt >= DESYNC_REFRESH_COOLDOWN_MS) {
+            lastDesyncSyncAt = now;
+            scheduleRefresh();
+          }
+        }
       },
       onRefresh: () => {
         scheduleRefresh();
