@@ -7,7 +7,9 @@ from contextlib import asynccontextmanager
 from datetime import datetime
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
+import traceback
 from typing import Any
 from urllib.parse import urlparse
 
@@ -89,12 +91,19 @@ class _RingLogHandler(logging.Handler):
     def emit(self, record: logging.LogRecord) -> None:
         try:
             self._seq += 1
+            message = record.getMessage()
+            if record.exc_info:
+                exc_text = "".join(traceback.format_exception(*record.exc_info)).strip()
+                if exc_text:
+                    message = f"{message}\n{exc_text}"
+            if len(message) > 2000:
+                message = message[:1997] + "..."
             entry = {
                 "id": self._seq,
                 "ts": datetime.fromtimestamp(record.created).strftime("%H:%M:%S"),
                 "level": record.levelname,
                 "logger": record.name,
-                "message": record.getMessage(),
+                "message": message,
             }
             self._buffer.append(entry)
             self._worker.publish("log", entry)
@@ -205,7 +214,7 @@ def create_app(
     db.init()
     worker = QueueWorker(db, downloads_dir=downloads_dir, cookies_dir=cookies_dir)
     bili_qr_manager = BiliQrLoginManager()
-    pot_manager = PotServerManager()
+    pot_manager = PotServerManager(state_dir=db_path.parent)
     thumb_cache = ThumbnailProxyCache(db_path.parent / "thumb_cache")
     log_buffer: deque[dict[str, Any]] = deque(maxlen=_MAX_LOG_ENTRIES)
     log_handler = _RingLogHandler(log_buffer, worker)
@@ -218,8 +227,20 @@ def create_app(
             app_logger.setLevel(logging.INFO)
         if bili_logger.level == logging.NOTSET or bili_logger.level > logging.INFO:
             bili_logger.setLevel(logging.INFO)
+        logs_dir = db_path.parent / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        file_handler = RotatingFileHandler(
+            logs_dir / "bilisync.log",
+            maxBytes=5 * 1024 * 1024,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(logging.INFO)
+        file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
         app_logger.addHandler(log_handler)
         bili_logger.addHandler(log_handler)
+        app_logger.addHandler(file_handler)
+        bili_logger.addHandler(file_handler)
         recovered = db.reset_interrupted_tasks()
         if recovered:
             logger.info("启动自愈：已复位 %d 个中断中的任务", recovered)
@@ -261,6 +282,9 @@ def create_app(
             pot_manager.stop()
             app_logger.removeHandler(log_handler)
             bili_logger.removeHandler(log_handler)
+            app_logger.removeHandler(file_handler)
+            bili_logger.removeHandler(file_handler)
+            file_handler.close()
             db.close()
 
     app = FastAPI(title="BiliSync v2", lifespan=lifespan)
@@ -365,6 +389,10 @@ def create_app(
             default_downloads_dir=downloads_dir,
             create_subdir=True,
         )
+
+    @app.post("/api/storage/cleanup-orphans")
+    async def cleanup_orphan_storage(dry_run: bool = False) -> dict[str, Any]:
+        return await asyncio.to_thread(worker.cleanup_orphan_media_files, dry_run=dry_run)
 
     @app.get("/api/logs")
     def get_logs(limit: int = 200) -> dict[str, Any]:
@@ -718,18 +746,22 @@ def create_app(
         task = db.get_task(task_id)
         if not task:
             raise HTTPException(status_code=404, detail="任务不存在")
+        if not worker.is_task_running(task_id) and task["status"] == "pending":
+            if db.delete_task_if_status(task_id, "pending"):
+                worker.cancel_predownload(task_id)
+                worker.cleanup_task_files(task, incomplete_only=False)
+                worker.wake()
+                worker.publish("refresh", {"task_id": task_id})
+                return {"ok": True}
+            task = db.get_task(task_id)
+            if not task:
+                return {"ok": True}
         if worker.is_task_running(task_id) or task["status"] in (
             "awaiting_review",
             "ready_to_download",
             "ready_to_upload",
         ):
             worker.cancel_task(task_id)
-        elif task["status"] == "pending":
-            worker.cancel_predownload(task_id)
-            worker.cleanup_task_files(task, incomplete_only=False)
-            db.delete_task(task_id)
-            worker.wake()
-            worker.publish("refresh", {"task_id": task_id})
         return {"ok": True}
 
     @app.delete("/api/tasks/{task_id}")

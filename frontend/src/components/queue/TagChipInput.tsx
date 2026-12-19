@@ -1,6 +1,10 @@
-import { useMemo, useState } from "react";
+import { forwardRef, useImperativeHandle, useMemo, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import { cn, sanitizeSingleTag, splitAndSanitizeTags } from "@/lib/utils";
+
+export interface TagChipInputHandle {
+  flushDraft: () => string[];
+}
 
 interface TagChipInputProps {
   tags: string[];
@@ -10,20 +14,18 @@ interface TagChipInputProps {
   disabled?: boolean;
 }
 
-export function TagChipInput({
-  tags,
-  suggestions = [],
-  onChange,
-  onInteract,
-  disabled,
-}: TagChipInputProps) {
+export const TagChipInput = forwardRef<TagChipInputHandle, TagChipInputProps>(function TagChipInput(
+  { tags, suggestions = [], onChange, onInteract, disabled },
+  ref
+) {
   const [draft, setDraft] = useState("");
+  const isComposingRef = useRef(false);
 
-  const commitDraft = (raw: string) => {
+  const commitDraft = (raw: string): string[] => {
     const trimmed = raw.trim();
     if (!trimmed) {
       setDraft("");
-      return;
+      return tags;
     }
     const next = splitAndSanitizeTags(trimmed, tags);
     setDraft("");
@@ -31,7 +33,17 @@ export function TagChipInput({
       onInteract?.();
       onChange(next);
     }
+    return next;
   };
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      flushDraft: () => commitDraft(draft),
+    }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [draft, tags, onChange, onInteract]
+  );
 
   const removeAt = (idx: number) => {
     onInteract?.();
@@ -48,6 +60,12 @@ export function TagChipInput({
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (isComposingRef.current || e.nativeEvent.isComposing || e.keyCode === 229) {
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      return;
+    }
     if (e.key === "Enter" || e.key === "," || e.key === "，" || e.key === " ") {
       if (draft.trim()) {
         e.preventDefault();
@@ -111,6 +129,12 @@ export function TagChipInput({
           value={draft}
           disabled={disabled || tags.length >= 10}
           onFocus={() => onInteract?.()}
+          onCompositionStart={() => {
+            isComposingRef.current = true;
+          }}
+          onCompositionEnd={() => {
+            isComposingRef.current = false;
+          }}
           onChange={(e) => {
             onInteract?.();
             setDraft(e.target.value);
@@ -160,4 +184,4 @@ export function TagChipInput({
       )}
     </div>
   );
-}
+});

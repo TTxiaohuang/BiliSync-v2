@@ -100,6 +100,7 @@ def _get_async_client(api_key: str, base_url: str, proxy: str = "") -> AsyncOpen
     http_kwargs: dict[str, Any] = {
         "timeout": httpx.Timeout(60.0, connect=15.0),
         "limits": httpx.Limits(max_connections=16, max_keepalive_connections=8),
+        "trust_env": False,
     }
     if clean_proxy:
         http_kwargs["proxy"] = clean_proxy

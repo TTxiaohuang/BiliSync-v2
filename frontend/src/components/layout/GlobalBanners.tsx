@@ -48,7 +48,9 @@ export function AlertBanner({ compact = false }: AlertBannerProps) {
         <Button
           size={compact ? "xs" : "sm"}
           variant="outline"
-          onClick={() => navigateToSettings("credentials")}
+          onClick={() =>
+            navigateToSettings(pauseReason.includes("AI 接口") ? "ai" : "credentials")
+          }
         >
           <Wrench className="h-3.5 w-3.5" />
           检查设置 / Cookies

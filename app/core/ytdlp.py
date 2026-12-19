@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlunparse
 
 from app.config import COOKIES_DIR, DOWNLOADS_DIR, YOUTUBE_QUALITY_OPTIONS, find_tool
 from app.core.cmd import CommandTimeoutError, run_command, run_command_sync
@@ -135,15 +135,25 @@ def _is_resume_corrupt_error(error_msg: str) -> bool:
 def _quality_args(quality: str) -> list[str]:
     q = (quality or "best").strip().lower()
     if q not in YOUTUBE_QUALITY_OPTIONS or q == "best":
-        return []
+        return [
+            "-f", "bv*+ba[format_note!*=?dubbed]/bv*+ba/b",
+            "-S", "lang",
+        ]
     if q == "1080p":
-        return ["-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b"]
+        return [
+            "-f", "bv*[height<=1080]+ba[format_note!*=?dubbed]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+            "-S", "lang",
+        ]
     if q == "mp4_best":
-        return ["-S", "vcodec:h264,res,acodec:m4a", "--merge-output-format", "mp4"]
+        return [
+            "-f", "bv*+ba[format_note!*=?dubbed]/bv*+ba/b",
+            "-S", "lang,vcodec:h264,res,acodec:m4a",
+            "--merge-output-format", "mp4",
+        ]
     if q == "mp4_1080p":
         return [
-            "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
-            "-S", "vcodec:h264,res,acodec:m4a",
+            "-f", "bv*[height<=1080]+ba[format_note!*=?dubbed]/bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b",
+            "-S", "lang,vcodec:h264,res,acodec:m4a",
             "--merge-output-format", "mp4",
         ]
     return []
@@ -362,7 +372,12 @@ def cleanup_media_files(
 def _remove_partial_remnants(video_id: str, downloads_dir: Path, keep: Path | None = None) -> list[str]:
     removed: list[str] = []
     for f in downloads_dir.glob(f"{video_id}.*"):
-        if f != keep and (f.suffix.lower() == ".part" or _is_split_stream_file(f)):
+        suf = f.suffix.lower()
+        if f != keep and (
+            suf in (".part", ".aria2", ".ytdl")
+            or ".part" in f.name.lower()
+            or _is_split_stream_file(f)
+        ):
             try:
                 f.unlink()
                 removed.append(f.name)
@@ -372,6 +387,9 @@ def _remove_partial_remnants(video_id: str, downloads_dir: Path, keep: Path | No
 
 
 _MERGE_TAGS = ("[Merger]", "[VideoRemuxer]", "[Fixup")
+_ARIA2_LINE_RE = re.compile(
+    r"\[#[0-9a-fA-F]+\s+.*?\((\d{1,3})%\)(?:.*?DL:(\S+))?(?:.*?ETA:([^\s\]]+))?"
+)
 
 
 def parse_progress_line(line: str) -> tuple[int, str] | None:
@@ -380,7 +398,20 @@ def parse_progress_line(line: str) -> tuple[int, str] | None:
     if "[ThumbnailsConvertor]" in line:
         return 2, "正在转换封面格式..."
     if "[download]" not in line:
-        return None
+        aria_m = _ARIA2_LINE_RE.search(line)
+        if not aria_m:
+            return None
+        pct = min(99, max(0, int(aria_m.group(1))))
+        parts = [f"正在下载 {pct}%"]
+        speed = (aria_m.group(2) or "").strip()
+        if speed and speed != "0B":
+            if not speed.lower().endswith("/s"):
+                speed = f"{speed}/s"
+            parts.append(speed)
+        eta = (aria_m.group(3) or "").strip()
+        if eta:
+            parts.append(f"剩余 {eta}")
+        return pct, " · ".join(parts)
     pct_m = re.search(r"([\d.]+)%", line)
     if not pct_m:
         return None
@@ -499,6 +530,15 @@ async def extract_meta(
             return {"ok": False, "error": f"元数据 JSON 解析失败: {exc}"}, used_cookies
         if not isinstance(meta, dict):
             return {"ok": False, "error": "yt-dlp 未返回有效视频元数据"}, used_cookies
+
+        live_status = str(meta.get("live_status") or "").strip().lower()
+        if meta.get("is_live") is True or live_status == "is_live":
+            return {"ok": False, "error": "该链接为正在进行的 YouTube 直播，暂不支持搬运直播流"}, used_cookies
+        if live_status == "is_upcoming":
+            return {"ok": False, "error": "该视频为尚未开播的首播/预约直播，请待开播结束后再搬运"}, used_cookies
+        availability = str(meta.get("availability") or "").strip().lower()
+        if availability in ("subscriber_only", "premium_only"):
+            return {"ok": False, "error": f"该视频受会员/订阅权限限制（{availability}），无法搬运"}, used_cookies
 
         return {
             "ok": True,
@@ -627,6 +667,32 @@ async def estimate_download_size(
     return size_bytes
 
 
+_CHANNEL_TABS = ("/videos", "/shorts", "/streams", "/playlists", "/live", "/releases", "/podcasts")
+_UNAVAILABLE_ENTRY_TITLES = frozenset({
+    "[Private video]",
+    "[Deleted video]",
+    "Private video",
+    "Deleted video",
+    "[私享视频]",
+    "[已删除视频]",
+    "[非公開動画]",
+    "[削除された動画]",
+})
+
+
+def _normalize_channel_url(raw_url: str) -> str:
+    parsed = urlparse((raw_url or "").strip())
+    raw_path = (parsed.path or "").rstrip("/")
+    path_lower = raw_path.lower()
+    if path_lower.endswith("/featured"):
+        new_path = raw_path[: -len("/featured")] + "/videos"
+    elif any(path_lower.endswith(tab) for tab in _CHANNEL_TABS):
+        new_path = raw_path
+    else:
+        new_path = f"{raw_path}/videos" if raw_path else "/videos"
+    return urlunparse((parsed.scheme, parsed.netloc, new_path, "", "", ""))
+
+
 async def extract_batch_urls(
     url: str,
     *,
@@ -653,12 +719,7 @@ async def extract_batch_urls(
         if list_id:
             target_url = f"https://www.youtube.com/playlist?list={list_id}"
     elif kind == "channel":
-        channel_tabs = ("/videos", "/shorts", "/streams", "/playlists", "/live", "/releases", "/podcasts")
-        path_lower = (urlparse(target_url).path or "").rstrip("/").lower()
-        if path_lower.endswith("/featured"):
-            target_url = target_url.rstrip("/")[: -len("/featured")] + "/videos"
-        elif not any(path_lower.endswith(tab) for tab in channel_tabs):
-            target_url = target_url.rstrip("/") + "/videos"
+        target_url = _normalize_channel_url(target_url)
 
     args = [
         "--flat-playlist",
@@ -691,13 +752,15 @@ async def extract_batch_urls(
             continue
         if entry.get("_type") == "playlist":
             continue
-        if entry.get("availability") in ("private", "needs_auth"):
+        if entry.get("availability") in ("private", "needs_auth", "subscriber_only", "premium_only"):
+            continue
+        if entry.get("live_status") in ("is_live", "is_upcoming"):
             continue
         vid = _sanitize_id(str(entry.get("id") or ""))
         if vid == "unknown":
             continue
         title = str(entry.get("title") or "").strip()
-        if vid == title or title in ("[Private video]", "[Deleted video]"):
+        if vid == title or title in _UNAVAILABLE_ENTRY_TITLES:
             continue
         results.append((f"youtube:{vid}", f"https://www.youtube.com/watch?v={vid}"))
 
@@ -735,6 +798,39 @@ async def _download_cover_only(
     except CommandTimeoutError:
         return False
     return (not res.cancelled) and res.returncode == 0
+
+
+async def _extract_cover_from_video(
+    video_path: Path,
+    *,
+    cancel_check: Callable[[], bool] | None = None,
+) -> Path | None:
+    """Fallback: extract a JPEG frame from the downloaded video via ffmpeg when thumbnail download fails."""
+    base_id = video_path.stem.split(".")[0]
+    target = video_path.parent / f"{base_id}.jpg"
+    ffmpeg = find_tool("ffmpeg")
+    for seek_args in (["-ss", "00:00:01"], []):
+        cmd = [
+            ffmpeg,
+            "-y",
+            *seek_args,
+            "-i",
+            str(video_path),
+            "-frames:v",
+            "1",
+            "-q:v",
+            "2",
+            str(target),
+        ]
+        try:
+            res = await run_command(cmd, timeout=30, cancel_check=cancel_check)
+        except (CommandTimeoutError, FileNotFoundError, OSError):
+            return None
+        if res.cancelled:
+            return None
+        if target.is_file() and target.stat().st_size > 0:
+            return target
+    return None
 
 
 async def download_video(
@@ -781,6 +877,8 @@ async def download_video(
             return {"ok": False, "cancelled": True, "error": "任务已取消"}
         if find_cover_for_video(existing):
             return {"ok": True, "video_path": str(existing), "video_id": video_id, "skipped": True}
+        if await _extract_cover_from_video(existing, cancel_check=cancel_check):
+            return {"ok": True, "video_path": str(existing), "video_id": video_id, "skipped": True}
 
     aria2c = find_tool("aria2c")
     has_aria2c = Path(aria2c).is_file()
@@ -804,7 +902,7 @@ async def download_video(
         if has_aria2c:
             extra.extend([
                 "--downloader", "aria2c",
-                "--downloader-args", "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --max-tries=10 --retry-wait=2",
+                "--downloader-args", "aria2c:-x 8 -s 8 -k 1M --file-allocation=none --max-tries=10 --retry-wait=2 --summary-interval=2",
             ])
         return build_ytdlp_cmd(*extra, url=url, options=run_opts, purpose="download")
 
@@ -843,6 +941,8 @@ async def download_video(
         final_video = await asyncio.to_thread(find_existing_video, video_id, downloads_dir)
         if not final_video:
             return {"ok": False, "error": "下载完成但未检测到包含视频轨的有效视频文件"}, used_cookies
+        if not find_cover_for_video(final_video):
+            await _extract_cover_from_video(final_video, cancel_check=cancel_check)
         if not find_cover_for_video(final_video):
             return {
                 "ok": False,

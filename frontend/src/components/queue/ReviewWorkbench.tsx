@@ -19,14 +19,14 @@ import {
 import { toast } from "sonner";
 import { BiliCardPreview } from "@/components/queue/BiliCardPreview";
 import { CategoryCombobox, findCategoryDisplay } from "@/components/queue/CategoryCombobox";
-import { TagChipInput } from "@/components/queue/TagChipInput";
+import { TagChipInput, type TagChipInputHandle } from "@/components/queue/TagChipInput";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { ConfirmButton } from "@/components/ui/confirm-button";
 import { Input, Textarea } from "@/components/ui/input";
 import { api } from "@/lib/api";
-import { cn, safeHref } from "@/lib/utils";
+import { cn, safeHref, sliceByCodePoints } from "@/lib/utils";
 import { useAppStore } from "@/store/useAppStore";
 import type { ReviewDraft, TaskItem } from "@/types/api";
 
@@ -178,6 +178,7 @@ export function ReviewWorkbench({
     typeof Notification === "undefined" ? "unsupported" : Notification.permission
   );
   const pausedSentRef = useRef<Set<number>>(new Set());
+  const tagInputRef = useRef<TagChipInputHandle>(null);
 
   const selected = selectedTask;
   const selectedIndex = Math.max(
@@ -214,7 +215,7 @@ export function ReviewWorkbench({
     const current = draft.title;
     const next = current.startsWith(prefix)
       ? current.slice(prefix.length)
-      : `${prefix}${current}`.slice(0, 80);
+      : sliceByCodePoints(`${prefix}${current}`, 80);
     updateDraft({ title: next });
   };
 
@@ -248,15 +249,21 @@ export function ReviewWorkbench({
 
   const handleApprove = useCallback(async () => {
     if (submitting || regenerating || batchApproving) return;
+    const flushedTags = tagInputRef.current?.flushDraft();
     const current =
       useAppStore.getState().reviewDrafts[selected.id] ?? buildInitialDraft(selected);
+    const finalTitle = current.title.trim();
+    if (!finalTitle) {
+      toast.error("投稿标题不能为空，请先填写标题");
+      return;
+    }
     setSubmitting(true);
     try {
       await api.submitReview(selected.id, {
         action: "approve",
-        title: current.title.trim(),
+        title: finalTitle,
         description: current.description.trim(),
-        tags: current.tags,
+        tags: flushedTags ?? current.tags,
         tid: Number(current.tid),
       });
       clearReviewDraft(selected.id);
@@ -272,20 +279,26 @@ export function ReviewWorkbench({
 
   const handleApproveAll = useCallback(async () => {
     if (reviewTasks.length === 0 || submitting || regenerating || batchApproving) return;
+    const flushedTags = tagInputRef.current?.flushDraft();
+    const drafts = useAppStore.getState().reviewDrafts;
+    const items = reviewTasks.map((t) => {
+      const current = drafts[t.id] ?? buildInitialDraft(t);
+      const title = (current.title.trim() || t.review_title || t.original_title || "").trim();
+      return {
+        task_id: t.id,
+        action: "approve" as const,
+        title,
+        description: current.description.trim(),
+        tags: t.id === selected.id ? (flushedTags ?? current.tags) : current.tags,
+        tid: Number(current.tid),
+      };
+    });
+    if (items.some((item) => !item.title)) {
+      toast.error("存在标题为空的待审任务，请先补全标题");
+      return;
+    }
     setBatchApproving(true);
     try {
-      const drafts = useAppStore.getState().reviewDrafts;
-      const items = reviewTasks.map((t) => {
-        const current = drafts[t.id] ?? buildInitialDraft(t);
-        return {
-          task_id: t.id,
-          action: "approve" as const,
-          title: current.title.trim(),
-          description: current.description.trim(),
-          tags: current.tags,
-          tid: Number(current.tid),
-        };
-      });
       const res = await api.batchSubmitReview(items);
       for (const t of res.tasks) {
         clearReviewDraft(t.id);
@@ -303,7 +316,7 @@ export function ReviewWorkbench({
     } finally {
       setBatchApproving(false);
     }
-  }, [reviewTasks, submitting, regenerating, batchApproving, clearReviewDraft, loadState]);
+  }, [reviewTasks, selected.id, submitting, regenerating, batchApproving, clearReviewDraft, loadState]);
 
   const handleSkip = useCallback(async () => {
     if (submitting || regenerating || batchApproving) return;
@@ -368,6 +381,8 @@ export function ReviewWorkbench({
   useEffect(() => {
     if (activeTab !== "queue") return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (document.querySelector('[role="dialog"]') !== null) return;
       if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         handleApprove();
@@ -717,6 +732,7 @@ export function ReviewWorkbench({
                     </span>
                   </div>
                   <TagChipInput
+                    ref={tagInputRef}
                     tags={draft.tags}
                     suggestions={selected.original_tags}
                     disabled={submitting || batchApproving}

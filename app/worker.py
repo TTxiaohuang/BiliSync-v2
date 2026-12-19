@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import (
+    ACTIVE_STATUSES,
     COOKIES_DIR,
     DEFAULT_FALLBACK_TID,
     DOWNLOADS_DIR,
@@ -22,9 +23,12 @@ from app.config import (
 from app.core.ai import AiOptions, async_rewrite_and_recommend, filter_valid_tags
 from app.core.bili_auth import check_and_refresh_bilibili_cookie, is_bilibili_upload_active
 from app.core.storage import (
+    check_local_disk_space,
     choose_download_target,
+    cleanup_orphan_media_in_dirs,
     inspect_ramdisk_path,
     is_disk_full_error,
+    move_media_to_local_disk,
     normalize_ramdisk_path,
 )
 from app.core.upload import classify_error, upload_video
@@ -653,6 +657,10 @@ class QueueWorker:
 
     async def _run_preprocess_one(self, task: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any] | None:
         task_id = task["id"]
+        fresh = self.db.get_task(task_id)
+        if not fresh or fresh["status"] != "pending":
+            return None
+        task = fresh
         self._stage_tasks["preprocess"] = task_id
         self._cancelled_ids.discard(task_id)
         yt_opts = YtDlpOptions.from_settings(settings, self.cookies_dir)
@@ -678,6 +686,7 @@ class QueueWorker:
                         task_id,
                         meta.get("error") or "元数据提取失败",
                         settings,
+                        stage="extract",
                         retry_status="pending",
                     )
                     return None
@@ -725,6 +734,7 @@ class QueueWorker:
                         task_id,
                         ai_res.get("error") or "AI 改写失败",
                         settings,
+                        stage="ai",
                         retry_status="pending",
                     )
                     return None
@@ -1002,10 +1012,13 @@ class QueueWorker:
 
     async def _run_download_one(self, task: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any] | None:
         task_id = task["id"]
+        fresh = self.db.get_task(task_id)
+        if not fresh or fresh["status"] not in ("pending", "ready_to_download"):
+            return None
         self._stage_tasks["download"] = task_id
         self._cancelled_ids.discard(task_id)
         try:
-            task = self.db.get_task(task_id) or task
+            task = self.db.get_task(task_id) or fresh
             is_pre_review = not bool(task["reviewed"])
             retry_status = "pending" if is_pre_review else "ready_to_download"
             valid_local = await asyncio.to_thread(
@@ -1079,6 +1092,21 @@ class QueueWorker:
                         else:
                             self._set_progress(task_id, "downloading", 2, f"{decision['reason']}...")
 
+                if not use_ramdisk and existing_anywhere is None:
+                    ok_space, _free_bytes, space_msg = await asyncio.to_thread(
+                        check_local_disk_space, self.downloads_dir
+                    )
+                    if not ok_space:
+                        self.db.update_task(
+                            task_id,
+                            status=retry_status,
+                            error=space_msg,
+                            error_kind="disk_full",
+                        )
+                        self.pause(space_msg)
+                        self.publish("refresh", {"task_id": task_id})
+                        return None
+
                 dl = await download_video(
                     task["url"],
                     downloads_dir=target_dir,
@@ -1126,6 +1154,7 @@ class QueueWorker:
                         task_id,
                         dl.get("error") or "视频下载失败",
                         settings,
+                        stage="download",
                         retry_status=retry_status,
                     )
                     return None
@@ -1181,10 +1210,13 @@ class QueueWorker:
 
     async def _run_upload_one(self, task: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any] | None:
         task_id = task["id"]
+        fresh = self.db.get_task(task_id)
+        if not fresh or fresh["status"] != "ready_to_upload":
+            return None
         self._stage_tasks["upload"] = task_id
         self._cancelled_ids.discard(task_id)
         try:
-            task = self.db.get_task(task_id) or task
+            task = self.db.get_task(task_id) or fresh
             if not await asyncio.to_thread(self._has_valid_cached_media, task["video_path"], deep=True):
                 logger.warning("任务 #%d 本地缓存视频或封面已丢失，退回待下载队列", task_id)
                 self.db.update_task(task_id, status="ready_to_download", video_path="")
@@ -1217,14 +1249,17 @@ class QueueWorker:
                     if self._stop_event.is_set():
                         return None
                     self._mark_cancelled(task_id)
+                    await self._evacuate_ramdisk_on_failure(task_id)
                     return None
                 self._handle_failure(
                     task_id,
                     up.get("error") or "B 站上传失败",
                     settings,
                     explicit_kind=up.get("error_kind"),
+                    stage="upload",
                     retry_status="ready_to_upload",
                 )
+                await self._evacuate_ramdisk_on_failure(task_id)
                 return None
 
             # Success! (Even if cancel raced with final submit, Bilibili already accepted the video.)
@@ -1301,6 +1336,47 @@ class QueueWorker:
         self._persist_runtime_state(cooldown_until=self.cooldown_until.isoformat(timespec="seconds"))
         logger.info("进入上传冷却期: %d 秒", delay)
 
+    async def _evacuate_ramdisk_on_failure(self, task_id: int) -> None:
+        task = self.db.get_task(task_id)
+        if not task or task["status"] != "failed" or not task.get("video_path"):
+            return
+        moved = await asyncio.to_thread(
+            move_media_to_local_disk,
+            task["video_path"],
+            default_dir=self.downloads_dir,
+        )
+        if moved:
+            self.db.update_task(task_id, video_path=moved)
+            logger.info("任务 #%d 上传失败，已将内存盘缓存迁移至本地硬盘：%s", task_id, moved)
+            self.publish("refresh", {"task_id": task_id})
+
+    def cleanup_orphan_media_files(self, *, dry_run: bool = False) -> dict[str, Any]:
+        protected_ids: set[str] = set()
+        for t in self.db.list_by_statuses(ACTIVE_STATUSES):
+            if not t:
+                continue
+            vid = extract_video_id(t.get("url") or "")
+            if vid != "unknown":
+                protected_ids.add(vid)
+            vpath = str(t.get("video_path") or "").strip()
+            if vpath:
+                protected_ids.add(Path(vpath).name.split(".", 1)[0])
+        for t in self.db.list_by_statuses(("failed",)):
+            if not t:
+                continue
+            vpath = str(t.get("video_path") or "").strip()
+            if not vpath:
+                continue
+            vid = extract_video_id(t.get("url") or "")
+            if vid != "unknown":
+                protected_ids.add(vid)
+            protected_ids.add(Path(vpath).name.split(".", 1)[0])
+        return cleanup_orphan_media_in_dirs(
+            self._allowed_download_dirs(),
+            protected_ids=protected_ids,
+            dry_run=dry_run,
+        )
+
     def cleanup_task_files(self, task: dict[str, Any] | None, *, incomplete_only: bool = False) -> list[str]:
         if not task:
             return []
@@ -1355,13 +1431,14 @@ class QueueWorker:
         settings: dict[str, Any],
         *,
         explicit_kind: str | None = None,
+        stage: str | None = None,
         retry_status: str = "pending",
     ) -> None:
-        kind = explicit_kind or classify_error(error)
+        kind = explicit_kind or classify_error(error, stage=stage)
         task = self.db.get_task(task_id)
         retry_count = int(task["retry_count"]) if task else 0
 
-        if kind in ("fatal_auth", "fatal_yt_auth"):
+        if kind in ("fatal_auth", "fatal_yt_auth", "fatal_ai_auth"):
             self.db.update_task(
                 task_id,
                 status="failed",
@@ -1372,6 +1449,10 @@ class QueueWorker:
             if kind == "fatal_yt_auth":
                 self.pause(
                     f"检测到 YouTube 登录失效或人机验证风控，队列已自动暂停（请重新导入 YouTube Cookies 后恢复）：{error[:160]}"
+                )
+            elif kind == "fatal_ai_auth":
+                self.pause(
+                    f"检测到 AI 接口鉴权失败或余额不足，队列已自动暂停（请检查「设置 → AI 改写引擎」后恢复）：{error[:160]}"
                 )
             else:
                 self.pause(f"检测到 B 站登录失效或风控，队列已自动暂停：{error[:160]}")

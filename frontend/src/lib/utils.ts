@@ -11,6 +11,10 @@ export function safeHref(url?: string | null): string {
   return "#";
 }
 
+export function sliceByCodePoints(text: string, maxLen: number): string {
+  return Array.from(text).slice(0, maxLen).join("");
+}
+
 const TAG_CLEAN_RE = /[^\u4e00-\u9fffA-Za-z0-9]+/g;
 const TAG_SPLIT_RE = /[\s,，、#|/]+/;
 

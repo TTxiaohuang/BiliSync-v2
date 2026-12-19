@@ -1489,4 +1489,198 @@ def test_download_step_reconciles_missing_ready_to_upload_during_cooldown(tmp_pa
     db.close()
 
 
+def test_worker_uncertain_submit_no_retry_and_ai_auth_pauses_queue(tmp_path: Path, monkeypatch):
+    from bilibili_api.video_uploader import VideoUploaderEvents
+    from PIL import Image
+    from app.core.cookies import save_bilibili_credential
+    from app.core.upload import upload_video
+
+    # 1. upload_video marks transient error after PRE_SUBMIT as uncertain_submit (no auto-retry)
+    cdir = tmp_path / "cookies"
+    save_bilibili_credential(sessdata="sess", bili_jct="jct", cookies_dir=cdir)
+    vpath = tmp_path / "sub1.mp4"
+    cpath = tmp_path / "sub1.png"
+    vpath.write_bytes(b"mp4")
+    Image.new("RGB", (2, 2), color=(0, 0, 255)).save(cpath)
+
+    class SubmitCrashUploader:
+        def __init__(self, pages, meta, cred):
+            self.handlers = {}
+
+        def on(self, name):
+            def deco(fn):
+                self.handlers[name] = fn
+                return fn
+            return deco
+
+        async def abort(self):
+            pass
+
+        async def start(self):
+            h = self.handlers["__ALL__"]
+            await h({"name": VideoUploaderEvents.PRE_SUBMIT.value, "data": ({},)})
+            raise TimeoutError("Connection timed out waiting for submit response")
+
+    monkeypatch.setattr("bilibili_api.video_uploader.VideoUploader", SubmitCrashUploader)
+    monkeypatch.setattr("app.core.bili_auth._configure_bili_network", lambda **kw: None)
+
+    up_res = asyncio.run(
+        upload_video(
+            video_path=str(vpath),
+            title="Submit Race",
+            description="D",
+            tags=["标签"],
+            tid=171,
+            source_url="https://youtu.be/sub1",
+            cookies_dir=cdir,
+        )
+    )
+    assert up_res["ok"] is False
+    assert up_res["error_kind"] == "uncertain_submit"
+    assert up_res["uncertain_submit"] is True
+
+    db = Database(tmp_path / "ai_auth.db")
+    db.init()
+    db.update_settings({"require_review": False, "max_retries": 3})
+    worker = QueueWorker(db, downloads_dir=tmp_path / "dl", cookies_dir=cdir)
+    t_sub = db.enqueue_items([("youtube:sub1", "https://youtu.be/sub1")])["added"][0]
+    db.update_task(t_sub["id"], status="ready_to_upload", reviewed=True, video_path=str(vpath))
+    worker._handle_failure(
+        t_sub["id"],
+        up_res["error"],
+        db.get_settings(),
+        explicit_kind=up_res["error_kind"],
+        stage="upload",
+        retry_status="ready_to_upload",
+    )
+    sub_final = db.get_task(t_sub["id"])
+    assert sub_final["status"] == "failed"
+    assert sub_final["error_kind"] == "uncertain_submit"
+    assert sub_final["retry_count"] == 0
+    assert worker.paused is False
+
+    # 2. AI 402/auth failure pauses queue immediately without failing remaining pending tasks
+    added = db.enqueue_items([
+        ("youtube:ai1", "https://youtu.be/ai1"),
+        ("youtube:ai2", "https://youtu.be/ai2"),
+    ])["added"]
+    t_ai1, t_ai2 = added[0], added[1]
+
+    async def fake_extract(url, **kw):
+        return {"ok": True, "url": url, "title": "Orig", "description": "D", "tags": ["t"], "thumbnail": ""}
+
+    async def fake_ai_402(**kw):
+        return {"ok": False, "error": "Error code: 402 - Insufficient Balance"}
+
+    monkeypatch.setattr("app.worker.extract_meta", fake_extract)
+    monkeypatch.setattr("app.worker.async_rewrite_and_recommend", fake_ai_402)
+    asyncio.run(worker._run_preprocess_one(t_ai1, db.get_settings()))
+
+    assert worker.paused is True
+    assert "AI 接口" in worker.pause_reason
+    assert db.get_task(t_ai1["id"])["status"] == "failed"
+    assert db.get_task(t_ai1["id"])["error_kind"] == "fatal_ai_auth"
+    assert db.get_task(t_ai2["id"])["status"] == "pending"
+    db.close()
+
+
+def test_ramdisk_evacuation_disk_space_guard_orphan_cleanup_and_logs(tmp_path: Path, monkeypatch):
+    import logging
+    from collections import namedtuple
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    gib = 1024 ** 3
+
+    db_path = tmp_path / "ops.db"
+    dl_dir = tmp_path / "downloads"
+    ram_dir = tmp_path / "ramdisk"
+    db = Database(db_path)
+    db.init()
+    db.update_settings({
+        "require_review": False,
+        "ramdisk_enabled": True,
+        "ramdisk_path": str(ram_dir),
+    })
+    worker = QueueWorker(db, downloads_dir=dl_dir, cookies_dir=tmp_path / "cookies")
+    worker._known_download_dirs.add(ram_dir)
+
+    # 1. Failed upload on RAM disk evacuates video + cover to local downloads_dir
+    v_ram = _make_media(ram_dir, "evac1")
+    t1 = db.enqueue_items([("youtube:evac1", "https://youtu.be/evac1")])["added"][0]
+    db.update_task(
+        t1["id"],
+        status="ready_to_upload",
+        reviewed=True,
+        review_title="Evac1",
+        video_path=str(v_ram),
+    )
+
+    async def fake_upload_fail(**kw):
+        return {"ok": False, "error": "视频文件格式不支持", "error_kind": "fatal"}
+
+    monkeypatch.setattr("app.worker.is_valid_video", lambda p: p.is_file())
+    monkeypatch.setattr("app.worker.upload_video", fake_upload_fail)
+    monkeypatch.setattr("app.worker.check_and_refresh_bilibili_cookie", lambda **kw: asyncio.sleep(0))
+    monkeypatch.setattr("app.core.storage.shutil.disk_usage", lambda p: Usage(10 * gib, 0, 10 * gib))
+
+    asyncio.run(worker._run_upload_one(db.get_task(t1["id"]), db.get_settings()))
+    t1_after = db.get_task(t1["id"])
+    assert t1_after["status"] == "failed"
+    assert not v_ram.exists()
+    assert not (ram_dir / "evac1.webp").exists()
+    assert Path(t1_after["video_path"]).parent == dl_dir.resolve()
+    assert (dl_dir / "evac1.mp4").is_file()
+    assert (dl_dir / "evac1.webp").is_file()
+
+    # 2. Low local disk space pauses queue before download
+    t2 = db.enqueue_items([("youtube:lowdisk2", "https://youtu.be/lowdisk2")])["added"][0]
+    db.update_task(t2["id"], status="ready_to_download", reviewed=True, review_title="LowDisk")
+    db.update_settings({"ramdisk_enabled": False})
+    monkeypatch.setattr("app.core.storage.shutil.disk_usage", lambda p: Usage(10 * gib, 9 * gib, 100 * 1024 * 1024))
+
+    asyncio.run(worker._run_download_one(db.get_task(t2["id"]), db.get_settings()))
+    t2_after = db.get_task(t2["id"])
+    assert t2_after["status"] == "ready_to_download"
+    assert t2_after["error_kind"] == "disk_full"
+    assert worker.paused is True
+    db.close()
+
+    # 3. API endpoints: retry conflict -> 409, orphan cleanup preserves protected media & removes orphans, logs + tracebacks
+    app = create_app(
+        db_path=db_path,
+        downloads_dir=dl_dir,
+        cookies_dir=tmp_path / "cookies",
+        start_worker=False,
+    )
+    with TestClient(app) as client:
+        # Create orphan file alongside evac1 (protected by failed task with video_path)
+        orphan = dl_dir / "orphan999.mp4"
+        orphan.write_bytes(b"orphan-data")
+        dry = client.post("/api/storage/cleanup-orphans", params={"dry_run": "true"}).json()
+        assert dry["count"] == 1
+        assert orphan.exists()
+
+        cleaned = client.post("/api/storage/cleanup-orphans").json()
+        assert cleaned["count"] == 1
+        assert not orphan.exists()
+        assert (dl_dir / "evac1.mp4").exists()
+
+        # Retry conflict when done task shares same video_id
+        t_dup = app.state.db.enqueue_items([("youtube:evac1", "https://youtu.be/evac1")])["added"][0]
+        app.state.db.update_task(t_dup["id"], status="done", bvid="BV1KEEP")
+        r_conflict = client.post(f"/api/tasks/{t1['id']}/retry", json={"re_review": False})
+        assert r_conflict.status_code == 409
+
+        # Ring log captures exception traceback and rotating file log exists
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            logging.getLogger("app.test_tb").exception("traceback-probe")
+        logs = client.get("/api/logs").json()["items"]
+        assert any("ZeroDivisionError" in item["message"] for item in logs)
+
+    assert (tmp_path / "logs" / "bilisync.log").is_file()
+
+
+
 

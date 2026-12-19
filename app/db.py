@@ -228,6 +228,10 @@ class Database:
             self._settings_cache = None
             if self._conn is not None:
                 try:
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except Exception:
+                    pass
+                try:
                     self._conn.close()
                 except Exception:
                     pass
@@ -360,10 +364,16 @@ class Database:
             total += cur3.rowcount
         return total
 
-    def _existing_video_ids_in_conn(self, conn: sqlite3.Connection, video_ids: list[str]) -> set[str]:
+    def _existing_video_ids_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        video_ids: list[str],
+        *,
+        include_skipped: bool = False,
+    ) -> set[str]:
         if not video_ids:
             return set()
-        dedup_statuses = (*ACTIVE_STATUSES, "done")
+        dedup_statuses = (*ACTIVE_STATUSES, "done", "skipped") if include_skipped else (*ACTIVE_STATUSES, "done")
         s_ph = ",".join("?" for _ in dedup_statuses)
         unique_ids = list(dict.fromkeys(video_ids))
         found: set[str] = set()
@@ -377,11 +387,16 @@ class Database:
             found.update(row["video_id"] for row in rows)
         return found
 
-    def existing_video_ids(self, video_ids: list[str]) -> set[str]:
+    def existing_video_ids(
+        self,
+        video_ids: list[str],
+        *,
+        include_skipped: bool = False,
+    ) -> set[str]:
         if not video_ids:
             return set()
         with self.connect() as conn:
-            return self._existing_video_ids_in_conn(conn, video_ids)
+            return self._existing_video_ids_in_conn(conn, video_ids, include_skipped=include_skipped)
 
     def enqueue_items(
         self,
@@ -389,6 +404,7 @@ class Database:
         *,
         source_type: str = "single",
         fallback_tid: int = DEFAULT_FALLBACK_TID,
+        include_skipped: bool | None = None,
     ) -> dict[str, list]:
         """Insert (video_id, url) pairs atomically, skipping duplicates already in queue or done."""
         unique_pairs: list[tuple[str, str]] = []
@@ -401,14 +417,24 @@ class Database:
             seen_batch.add(vid)
             unique_pairs.append((vid, url))
 
+        check_skipped = (source_type in ("playlist", "channel")) if include_skipped is None else bool(include_skipped)
         added: list[dict[str, Any]] = []
         ts = now_iso()
 
         with self.connect() as conn:
-            already = self._existing_video_ids_in_conn(conn, [vid for vid, _ in unique_pairs])
+            vids = [vid for vid, _ in unique_pairs]
+            already_active_or_done = self._existing_video_ids_in_conn(conn, vids, include_skipped=False)
+            already_skipped = (
+                self._existing_video_ids_in_conn(conn, vids, include_skipped=True) - already_active_or_done
+                if check_skipped
+                else set()
+            )
             for vid, url in unique_pairs:
-                if vid in already:
+                if vid in already_active_or_done:
                     skipped.append({"video_id": vid, "url": url, "reason": "already_exists"})
+                    continue
+                if vid in already_skipped:
+                    skipped.append({"video_id": vid, "url": url, "reason": "already_skipped"})
                     continue
                 cur = conn.execute(
                     """
@@ -727,28 +753,65 @@ class Database:
             updated = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _row_to_task(updated)
 
+    def _find_conflicting_task_in_conn(
+        self,
+        conn: sqlite3.Connection,
+        video_id: str,
+        exclude_id: int,
+    ) -> sqlite3.Row | None:
+        conflict_statuses = (*ACTIVE_STATUSES, "done")
+        s_ph = ",".join("?" for _ in conflict_statuses)
+        return conn.execute(
+            f"""
+            SELECT id, status, bvid FROM tasks
+            WHERE video_id = ? AND id != ? AND status IN ({s_ph})
+            ORDER BY CASE status WHEN 'done' THEN 0 ELSE 1 END ASC, id ASC
+            LIMIT 1
+            """,
+            (video_id, exclude_id, *conflict_statuses),
+        ).fetchone()
+
     def retry_task(self, task_id: int, *, re_review: bool = False) -> dict[str, Any] | None:
-        task = self.get_task(task_id)
-        if not task:
-            return None
-        if task["status"] not in ("failed", "skipped"):
-            raise ValueError(f"任务当前状态为 {task['status']}，仅失败或已跳过的任务支持重试")
-        updates: dict[str, Any] = {
-            "status": "pending",
-            "error": "",
-            "error_kind": "",
-            "next_retry_at": None,
-            "finished_at": None,
-            "retry_count": 0,
-        }
-        if re_review:
-            updates["reviewed"] = False
-            if task.get("review_title"):
-                updates["status"] = "awaiting_review"
-        elif task.get("reviewed"):
-            # Skip metadata/AI/review; download stage will smart-skip if valid video+cover already exist.
-            updates["status"] = "ready_to_download"
-        return self.update_task(task_id, **updates)
+        ts = now_iso()
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            task = _row_to_task(row)
+            if not task:
+                return None
+            if task["status"] not in ("failed", "skipped"):
+                raise ValueError(f"任务当前状态为 {task['status']}，仅失败或已跳过的任务支持重试")
+
+            conflict = self._find_conflicting_task_in_conn(conn, task["video_id"], task_id)
+            if conflict is not None:
+                if conflict["status"] == "done":
+                    raise ValueError(
+                        f"该视频已成功上传（任务 #{conflict['id']}，{conflict['bvid'] or '已完成'}），为避免重复投稿已拦截重试"
+                    )
+                raise ValueError(
+                    f"该视频已在队列中（任务 #{conflict['id']}，状态：{conflict['status']}），请勿重复重试"
+                )
+
+            next_status = "pending"
+            next_reviewed = 1 if task.get("reviewed") else 0
+            if re_review:
+                next_reviewed = 0
+                if task.get("review_title"):
+                    next_status = "awaiting_review"
+            elif task.get("reviewed"):
+                # Skip metadata/AI/review; download stage will smart-skip if valid video+cover already exist.
+                next_status = "ready_to_download"
+
+            conn.execute(
+                """
+                UPDATE tasks
+                SET status = ?, reviewed = ?, error = '', error_kind = '',
+                    next_retry_at = NULL, finished_at = NULL, retry_count = 0, updated_at = ?
+                WHERE id = ?
+                """,
+                (next_status, next_reviewed, ts, task_id),
+            )
+            refreshed = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _row_to_task(refreshed)
 
     def batch_retry_tasks(
         self,
@@ -762,6 +825,7 @@ class Database:
             return []
         ts = now_iso()
         updated_tasks: list[dict[str, Any]] = []
+        activated_video_ids: set[str] = set()
         with self.connect() as conn:
             for tid in unique_ids:
                 row = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
@@ -769,6 +833,9 @@ class Database:
                     continue
                 task = _row_to_task(row)
                 if not task or task["status"] not in ("failed", "skipped"):
+                    continue
+                vid = task["video_id"]
+                if vid in activated_video_ids or self._find_conflicting_task_in_conn(conn, vid, tid) is not None:
                     continue
                 next_status = "pending"
                 next_reviewed = 1 if task.get("reviewed") else 0
@@ -787,6 +854,7 @@ class Database:
                     """,
                     (next_status, next_reviewed, ts, tid),
                 )
+                activated_video_ids.add(vid)
                 refreshed = conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
                 if refreshed:
                     updated_tasks.append(_row_to_task(refreshed))
@@ -795,6 +863,14 @@ class Database:
     def delete_task(self, task_id: int) -> bool:
         with self.connect() as conn:
             cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            return cur.rowcount > 0
+
+    def delete_task_if_status(self, task_id: int, expected_status: str) -> bool:
+        with self.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE id = ? AND status = ?",
+                (task_id, expected_status),
+            )
             return cur.rowcount > 0
 
     def clear_pending(self) -> int:

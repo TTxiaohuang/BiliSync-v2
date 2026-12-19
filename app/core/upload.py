@@ -101,16 +101,63 @@ _TRANSIENT_KEYWORDS = (
     "recv failure", "ssl", "dns", "curl: (6)", "curl: (28)", "curl: (35)",
     "分片连续失败", "分片失败过多", "速度过慢", "首片响应过慢", "网络不稳定",
 )
-_TRANSIENT_CODE_RE = re.compile(r"(?<!\d)(429|502|503|504)(?!\d)")
+_TRANSIENT_CODE_RE = re.compile(r"(?<!\d)(429|502|503|504|21016|21017|21070)(?!\d)")
+
+_AI_AUTH_OR_QUOTA_KEYWORDS = (
+    "invalid_api_key",
+    "incorrect api key",
+    "invalid api key",
+    "authentication_error",
+    "authentication failed",
+    "invalid x-api-key",
+    "unauthorized",
+    "insufficient_quota",
+    "insufficient balance",
+    "insufficient_balance",
+    "exceeded your current quota",
+    "billing",
+    "余额不足",
+    "额度不足",
+    "欠费",
+    "api key 无效",
+    "密钥无效",
+    "鉴权失败",
+    "权限不足",
+    "无权访问该模型",
+    "的 api key",
+    "请填写完整的 api base url",
+)
+_AI_AUTH_OR_QUOTA_CODE_RE = re.compile(r"(?<!\d)(401|402|403)(?!\d)")
 
 
 class _LineFailoverError(RuntimeError):
     """Raised when the active CDN line is stalling or failing and should switch to a fallback line."""
 
 
-def classify_error(error_msg: str) -> str:
-    """Classify errors into 'fatal_yt_auth', 'fatal_auth', 'transient', or 'fatal'."""
+def classify_error(error_msg: str, *, stage: str | None = None) -> str:
+    """Classify errors into 'fatal_yt_auth', 'fatal_auth', 'fatal_ai_auth', 'transient', or 'fatal'."""
     low = (error_msg or "").lower()
+    if stage == "ai":
+        if any(kw in low for kw in _AI_AUTH_OR_QUOTA_KEYWORDS) or _AI_AUTH_OR_QUOTA_CODE_RE.search(low):
+            return "fatal_ai_auth"
+        if any(kw in low for kw in _TRANSIENT_KEYWORDS) or _TRANSIENT_CODE_RE.search(low):
+            return "transient"
+        return "fatal"
+
+    if stage in ("extract", "download"):
+        if any(kw in low for kw in _YOUTUBE_AUTH_OR_BOT_KEYWORDS):
+            return "fatal_yt_auth"
+        if any(kw in low for kw in _TRANSIENT_KEYWORDS) or _TRANSIENT_CODE_RE.search(low):
+            return "transient"
+        return "fatal"
+
+    if stage == "upload":
+        if any(kw in low for kw in _AUTH_OR_RISK_KEYWORDS) or _AUTH_OR_RISK_CODE_RE.search(low):
+            return "fatal_auth"
+        if any(kw in low for kw in _TRANSIENT_KEYWORDS) or _TRANSIENT_CODE_RE.search(low):
+            return "transient"
+        return "fatal"
+
     if any(kw in low for kw in _YOUTUBE_AUTH_OR_BOT_KEYWORDS):
         return "fatal_yt_auth"
     if any(kw in low for kw in _AUTH_OR_RISK_KEYWORDS) or _AUTH_OR_RISK_CODE_RE.search(low):
@@ -275,14 +322,15 @@ async def probe_upload_lines(
             f"{line['upcdn']}({_format_speed(bps)})" for line, bps in succeeded
         )
         logger.info("B 站上传线路测速完成: %s", summary)
+        _LINE_PROBE_CACHE[cache_key] = (time.monotonic(), ranked)
     else:
         # Fallback to known healthy order (excluding bda2 unless nothing else exists).
         ranked = [line for line in candidates if line.get("upcdn") != "bda2"]
         if not ranked:
             ranked = [dict(_BUILTIN_LINES[name]) for name in _DEFAULT_HEALTHY_ORDER]
         logger.warning("B 站测速全部超时，使用默认高速备选线路: %s", [l["upcdn"] for l in ranked])
-
-    _LINE_PROBE_CACHE[cache_key] = (time.monotonic(), ranked)
+        # Keep only a short 30s TTL on unprobed fallback so transient outages do not poison 10 minutes.
+        _LINE_PROBE_CACHE[cache_key] = (time.monotonic() - _PROBE_CACHE_TTL + 30.0, ranked)
     return [dict(item) for item in ranked]
 
 
@@ -843,7 +891,17 @@ async def upload_video(
                         return {"ok": False, "cancelled": True, "error": "任务已手动取消"}
                     err = str(exc) or type(exc).__name__
                     last_error = err
-                    kind = classify_error(err)
+                    kind = classify_error(err, stage="upload")
+                    if entered_submit and kind == "transient":
+                        return {
+                            "ok": False,
+                            "error": (
+                                f"稿件提交阶段网络异常（{err}），B 站可能已接收投稿，"
+                                "为防重复投稿已停止自动重试，请先前往 B 站创作中心确认后再决定是否重试"
+                            ),
+                            "error_kind": "uncertain_submit",
+                            "uncertain_submit": True,
+                        }
                     if has_fallback and not entered_submit and (isinstance(exc, _LineFailoverError) or kind == "transient"):
                         next_upcdn = str(candidate_lines[idx + 1].get("upcdn") or "备用线路")
                         demote_upload_line(proxy, upcdn)

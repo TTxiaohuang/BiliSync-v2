@@ -250,7 +250,7 @@ def test_bilibili_cookie(cookies_dir: Path = COOKIES_DIR, proxy: str = "") -> di
     }
     try:
         import httpx
-        with httpx.Client(proxy=proxy or None, timeout=8.0, follow_redirects=True) as client:
+        with httpx.Client(proxy=proxy or None, timeout=8.0, follow_redirects=True, trust_env=False) as client:
             resp = client.get(_BILIBILI_NAV_URL, headers=headers)
         payload = resp.json()
     except Exception as exc:

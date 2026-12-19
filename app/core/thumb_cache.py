@@ -174,6 +174,7 @@ class ThumbnailProxyCache:
         kwargs: dict[str, Any] = {
             "timeout": httpx.Timeout(8.0, connect=4.0),
             "follow_redirects": False,
+            "trust_env": False,
             "limits": httpx.Limits(max_connections=20, max_keepalive_connections=10, keepalive_expiry=60.0),
             "headers": {"User-Agent": "Mozilla/5.0"},
         }

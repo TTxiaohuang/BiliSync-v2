@@ -11,6 +11,7 @@ from typing import Any
 # DASH video+audio download followed by ffmpeg remux/merge peaks at ~2x final file size.
 RAMDISK_MERGE_HEADROOM_FACTOR = 2.2
 RAMDISK_MIN_FREE_MARGIN_BYTES = 128 * 1024 * 1024  # 128 MiB safety buffer
+LOCAL_DISK_MIN_FREE_BYTES = 512 * 1024 * 1024  # 512 MiB minimum free space for local download directory
 _WINDOWS_DRIVE_ONLY_RE = re.compile(r"^[A-Za-z]:$")
 
 _DISK_FULL_HINTS = (
@@ -323,4 +324,140 @@ def choose_download_target(
         "use_ramdisk": True,
         "reason": f"未获取到预估体积，尝试内存盘优先（可用 {format_bytes(free_bytes)}，若空间不足将自动回落硬盘）",
         "free_bytes": free_bytes,
+    }
+
+
+def check_local_disk_space(
+    target_dir: Path,
+    *,
+    min_free_bytes: int = LOCAL_DISK_MIN_FREE_BYTES,
+) -> tuple[bool, int, str]:
+    """Verify default download directory has enough free disk space before starting a download."""
+    probe_dir = target_dir
+    try:
+        probe_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        while not probe_dir.exists() and probe_dir.parent != probe_dir:
+            probe_dir = probe_dir.parent
+    try:
+        usage = shutil.disk_usage(probe_dir)
+    except OSError:
+        return True, 0, ""
+    free_bytes = int(usage.free)
+    if free_bytes < min_free_bytes:
+        msg = (
+            f"本地下载目录剩余空间不足（仅剩 {format_bytes(free_bytes)}，"
+            f"低于最低安全阈值 {format_bytes(min_free_bytes)}），队列已自动暂停，请清理空间后恢复"
+        )
+        return False, free_bytes, msg
+    return True, free_bytes, ""
+
+
+def move_media_to_local_disk(
+    video_path: str | Path,
+    *,
+    default_dir: Path,
+) -> str | None:
+    """Evacuate cached video + cover from RAM disk to local disk so failed tasks don't clog RAM."""
+    from app.core.ytdlp import find_cover_for_video
+
+    src_video = Path(video_path)
+    if not src_video.is_file():
+        return None
+    try:
+        src_resolved = src_video.resolve()
+        dst_root = default_dir.resolve()
+    except OSError:
+        return None
+    if src_resolved.is_relative_to(dst_root):
+        return None
+
+    cover = find_cover_for_video(src_video)
+    files_to_move: list[Path] = [src_video]
+    if cover is not None and cover.is_file():
+        files_to_move.append(cover)
+
+    total_bytes = sum(f.stat().st_size for f in files_to_move)
+    try:
+        default_dir.mkdir(parents=True, exist_ok=True)
+        usage = shutil.disk_usage(dst_root)
+        if int(usage.free) < total_bytes + RAMDISK_MIN_FREE_MARGIN_BYTES:
+            return None
+    except OSError:
+        return None
+
+    moved_pairs: list[tuple[Path, Path]] = []
+    try:
+        for src in files_to_move:
+            dst = dst_root / src.name
+            tmp_dst = dst_root / f".{src.name}.{uuid.uuid4().hex[:6]}.moving"
+            shutil.copy2(src, tmp_dst)
+            tmp_dst.replace(dst)
+            moved_pairs.append((src, dst))
+    except OSError:
+        for _, dst in moved_pairs:
+            try:
+                if dst.exists():
+                    dst.unlink()
+            except OSError:
+                pass
+        return None
+
+    for src, _ in moved_pairs:
+        try:
+            src.unlink()
+        except OSError:
+            pass
+    return str(dst_root / src_video.name)
+
+
+def cleanup_orphan_media_in_dirs(
+    dirs: list[Path],
+    *,
+    protected_ids: set[str],
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Scan download directories and remove files whose base video_id is not protected."""
+    removed: list[str] = []
+    freed_bytes = 0
+    seen_dirs: set[Path] = set()
+
+    for root in dirs:
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            resolved_root = root
+        if resolved_root in seen_dirs or not resolved_root.is_dir():
+            continue
+        seen_dirs.add(resolved_root)
+
+        try:
+            entries = list(resolved_root.iterdir())
+        except OSError:
+            continue
+
+        for entry in entries:
+            if not entry.is_file():
+                continue
+            name = entry.name
+            if name.startswith(".bilisync_probe_") or name.endswith(".moving"):
+                continue
+            base_id = name.split(".", 1)[0]
+            if not base_id or base_id in protected_ids:
+                continue
+            try:
+                size = entry.stat().st_size
+                if not dry_run:
+                    entry.unlink()
+                removed.append(str(entry))
+                freed_bytes += int(size)
+            except OSError:
+                pass
+
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "count": len(removed),
+        "freed_bytes": freed_bytes,
+        "removed_files": removed,
     }

@@ -1363,3 +1363,287 @@ def test_ramdisk_storage_helpers_and_size_estimation(tmp_path: Path, monkeypatch
     assert _extract_estimated_bytes_from_meta({}) is None
 
 
+def test_db_retry_dedup_skipped_batch_dedup_and_atomic_delete(tmp_path: Path):
+    import pytest
+
+    db = Database(tmp_path / "dedup.db")
+    db.init()
+
+    # 1. Skipped video skipped on playlist/channel batch import, allowed on single enqueue
+    t_skip = db.enqueue_items([("youtube:sk1", "https://youtu.be/sk1")])["added"][0]
+    db.update_task(t_skip["id"], status="skipped")
+
+    batch_res = db.enqueue_items(
+        [("youtube:sk1", "https://youtu.be/sk1"), ("youtube:fresh1", "https://youtu.be/fresh1")],
+        source_type="playlist",
+    )
+    assert [t["video_id"] for t in batch_res["added"]] == ["youtube:fresh1"]
+    assert batch_res["skipped"] == [
+        {"video_id": "youtube:sk1", "url": "https://youtu.be/sk1", "reason": "already_skipped"}
+    ]
+
+    single_res = db.enqueue_items([("youtube:sk1", "https://youtu.be/sk1")], source_type="single")
+    assert len(single_res["added"]) == 1
+    second_id = single_res["added"][0]["id"]
+
+    # 2. retry_task rejects retrying skipped/failed when another task with same video_id is active or done
+    with pytest.raises(ValueError, match="已在队列中"):
+        db.retry_task(t_skip["id"])
+
+    db.update_task(second_id, status="done", bvid="BV1DUP")
+    with pytest.raises(ValueError, match="已成功上传"):
+        db.retry_task(t_skip["id"])
+
+    # 3. batch_retry_tasks skips conflicting duplicates and deduplicates within the same batch
+    f1 = db.enqueue_items([("youtube:dupFail", "https://youtu.be/dupFail")])["added"][0]["id"]
+    db.update_task(f1, status="failed", error="err1")
+    f2 = db.enqueue_items([("youtube:dupFail", "https://youtu.be/dupFail")])["added"][0]["id"]
+    db.update_task(f2, status="failed", error="err2")
+
+    retried = db.batch_retry_tasks([f1, f2, t_skip["id"]])
+    assert [t["id"] for t in retried] == [f1]
+    assert db.get_task(f1)["status"] == "pending"
+    assert db.get_task(f2)["status"] == "failed"
+
+    # 4. delete_task_if_status only deletes when status matches
+    assert db.delete_task_if_status(f1, "downloading") is False
+    assert db.get_task(f1) is not None
+    assert db.delete_task_if_status(f1, "pending") is True
+    assert db.get_task(f1) is None
+
+    # 5. Database.close() checkpoints WAL cleanly
+    db.close()
+
+
+def test_stage_aware_classify_error_and_trust_env_false(tmp_path: Path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    from app.core.ai import _get_async_client, close_ai_clients
+    from app.core.cookies import test_bilibili_cookie
+    from app.core.thumb_cache import ThumbnailProxyCache
+
+    # Stage-aware classify_error
+    assert classify_error("权限不足", stage="ai") == "fatal_ai_auth"
+    assert classify_error("Error code: 402 - Insufficient Balance", stage="ai") == "fatal_ai_auth"
+    assert classify_error("权限不足", stage="download") == "fatal"
+    assert classify_error("权限不足", stage="upload") == "fatal_auth"
+    assert classify_error("B 站投稿频率过快 code=21016", stage="upload") == "transient"
+
+    # trust_env=False checks
+    cdir = tmp_path / "cookies"
+    save_bilibili_credential(sessdata="s", bili_jct="j", cookies_dir=cdir)
+    seen_client_kwargs: list[dict] = []
+
+    class FakeSyncHttpxClient:
+        def __init__(self, **kw):
+            seen_client_kwargs.append({"where": "cookies", **kw})
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def get(self, *a, **kw):
+            return SimpleNamespace(json=lambda: {"code": 0, "data": {"isLogin": True, "uname": "U"}})
+
+    monkeypatch.setattr("httpx.Client", FakeSyncHttpxClient)
+    res_bili = test_bilibili_cookie(cdir)
+    assert res_bili["ok"] is True
+    assert seen_client_kwargs[-1]["trust_env"] is False
+
+    async def _check_async_clients():
+        ai_client = _get_async_client("sk-trust-env", "https://api.deepseek.com/v1", "")
+        assert ai_client._client._trust_env is False
+        await close_ai_clients()
+
+        tc = ThumbnailProxyCache(tmp_path / "tc")
+        tc_client = tc._get_client("")
+        assert tc_client._trust_env is False
+        await tc.close()
+
+    asyncio.run(_check_async_clients())
+
+
+def test_ytdlp_channel_query_live_guard_audio_track_aria2_and_cover_fallback(tmp_path: Path, monkeypatch):
+    import asyncio
+    import json
+    from app.core.cmd import CommandResult
+    from app.core.ytdlp import (
+        _DownloadProgressTracker,
+        _quality_args,
+        _remove_partial_remnants,
+        download_video,
+        extract_batch_urls,
+        extract_meta,
+    )
+
+    # 1. Channel query stripping + localized unavailable & live/upcoming entry filtering
+    seen_urls: list[str] = []
+
+    async def fake_batch(c, **kw):
+        seen_urls.append(c[-1])
+        payload = {
+            "entries": [
+                {"id": "good1234567", "title": "Good VOD", "live_status": "was_live"},
+                {"id": "live1234567", "title": "Live Stream", "live_status": "is_live"},
+                {"id": "upcm1234567", "title": "Premiere", "live_status": "is_upcoming"},
+                {"id": "priv1234567", "title": "[私享视频]"},
+                {"id": "memb1234567", "title": "Member Only", "availability": "subscriber_only"},
+            ]
+        }
+        return CommandResult(0, json.dumps(payload).encode(), b"")
+
+    monkeypatch.setattr("app.core.ytdlp.run_command", fake_batch)
+    res1 = asyncio.run(extract_batch_urls("https://www.youtube.com/@mkbhd?si=share123"))
+    res2 = asyncio.run(extract_batch_urls("https://www.youtube.com/@mkbhd/featured?si=share456"))
+    assert seen_urls == [
+        "https://www.youtube.com/@mkbhd/videos",
+        "https://www.youtube.com/@mkbhd/videos",
+    ]
+    assert res1 == [("youtube:good1234567", "https://www.youtube.com/watch?v=good1234567")]
+    assert res2 == [("youtube:good1234567", "https://www.youtube.com/watch?v=good1234567")]
+
+    # 2. extract_meta blocks live / upcoming / subscriber_only and allows was_live
+    meta_payload = {"webpage_url": "https://www.youtube.com/watch?v=v1", "title": "T", "is_live": True}
+
+    async def fake_meta_run(c, **kw):
+        return CommandResult(0, json.dumps(meta_payload).encode(), b"")
+
+    monkeypatch.setattr("app.core.ytdlp.run_command", fake_meta_run)
+    assert asyncio.run(extract_meta("https://youtu.be/v1"))["ok"] is False
+
+    meta_payload = {"webpage_url": "https://www.youtube.com/watch?v=v1", "title": "T", "live_status": "is_upcoming"}
+    assert asyncio.run(extract_meta("https://youtu.be/v1"))["ok"] is False
+
+    meta_payload = {"webpage_url": "https://www.youtube.com/watch?v=v1", "title": "T", "availability": "subscriber_only"}
+    assert asyncio.run(extract_meta("https://youtu.be/v1"))["ok"] is False
+
+    meta_payload = {"webpage_url": "https://www.youtube.com/watch?v=v1", "title": "VOD", "live_status": "was_live"}
+    ok_vod = asyncio.run(extract_meta("https://youtu.be/v1"))
+    assert ok_vod["ok"] is True and ok_vod["title"] == "VOD"
+
+    # 3. _quality_args excludes dubbed tracks and prioritizes lang before acodec:m4a
+    q_mp4 = _quality_args("mp4_1080p")
+    assert any("dubbed" in x for x in q_mp4)
+    s_idx = q_mp4.index("-S")
+    assert q_mp4[s_idx + 1].startswith("lang,")
+
+    # 4. aria2c progress parsing + .aria2/.ytdl cleanup
+    p_aria = parse_progress_line("[#3a9f12 20MiB/100MiB(20%) CN:8 DL:5.4MiB ETA:14s]")
+    assert p_aria is not None
+    assert p_aria[0] == 20
+    assert "5.4MiB/s" in p_aria[1]
+    assert "剩余 14s" in p_aria[1]
+
+    tracker = _DownloadProgressTracker()
+    tracker.feed("[download] Destination: ariaVid.f401.mp4")
+    t_aria = tracker.feed("[#3a9f12 50MiB/100MiB(50%) CN:8 DL:8.0MiB ETA:6s]")
+    assert t_aria is not None and t_aria[0] == 42 and "视频轨" in t_aria[1]
+
+    rem_dir = tmp_path / "rem"
+    rem_dir.mkdir()
+    (rem_dir / "v1.mp4.aria2").write_bytes(b"a")
+    (rem_dir / "v1.mp4.ytdl").write_bytes(b"y")
+    (rem_dir / "v1.mp4.part").write_bytes(b"p")
+    removed = _remove_partial_remnants("v1", rem_dir)
+    assert set(removed) == {"v1.mp4.aria2", "v1.mp4.ytdl", "v1.mp4.part"}
+
+    # 5. ffmpeg cover fallback creates cover when yt-dlp thumbnail missing
+    cov_dir = tmp_path / "cov_fb"
+
+    async def fake_dl_with_ffmpeg_fb(cmd, **kw):
+        cov_dir.mkdir(parents=True, exist_ok=True)
+        if "ffmpeg" in Path(cmd[0]).name.lower() or "-frames:v" in cmd:
+            (cov_dir / "fbVid123.jpg").write_bytes(b"ffmpeg-jpg")
+            return CommandResult(0, b"", b"")
+        (cov_dir / "fbVid123.mp4").write_bytes(b"video-bytes")
+        return CommandResult(0, b"", b"")
+
+    monkeypatch.setattr("app.core.ytdlp.run_command", fake_dl_with_ffmpeg_fb)
+    monkeypatch.setattr("app.core.ytdlp.check_has_video_track", lambda p: True)
+    fb_res = asyncio.run(download_video("https://youtu.be/fbVid123", downloads_dir=cov_dir, cookies_dir=tmp_path / "ck"))
+    assert fb_res["ok"] is True
+    assert (cov_dir / "fbVid123.jpg").is_file()
+
+
+def test_pot_manager_orphan_reclaim_and_stderr_tail_logging(tmp_path: Path, monkeypatch, caplog):
+    import json
+    import logging
+
+    fake_bin = tmp_path / "bgutil-pot.exe"
+    fake_bin.write_bytes(b"bin")
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+
+    # Case 1: Orphaned PID from previous crash with stale proxy is terminated and restarted
+    (state_dir / "pot_server.json").write_text(
+        json.dumps({"pid": 43210, "url": "http://127.0.0.1:4416", "proxy": "http://old:7890"}),
+        encoding="utf-8",
+    )
+    terminated_pids: list[int] = []
+    spawned: list[dict] = []
+
+    class FakeProc:
+        def __init__(self, cmd, env, stderr_fh):
+            self.pid = 55501
+            self.cmd = cmd
+            self.env = env
+            self.stderr_fh = stderr_fh
+            self.alive = True
+            self.returncode = None
+
+        def poll(self):
+            return None if self.alive else 0
+
+        def terminate(self):
+            self.alive = False
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            self.alive = False
+            return 0
+
+    def fake_popen(cmd, **kw):
+        p = FakeProc(cmd, kw.get("env", {}), kw.get("stderr"))
+        spawned.append({"proc": p, "cmd": cmd, "env": kw.get("env", {})})
+        return p
+
+    mgr = PotServerManager(state_dir=state_dir)
+    monkeypatch.setattr(mgr, "find_binary", lambda: fake_bin)
+    monkeypatch.setattr("app.core.pot._is_pid_running_pot", lambda pid, name="bgutil-pot": pid == 43210)
+    monkeypatch.setattr("app.core.pot._terminate_pid", lambda pid: terminated_pids.append(pid))
+    monkeypatch.setattr("app.core.pot.subprocess.Popen", fake_popen)
+    monkeypatch.setattr("app.core.pot.ping_pot_server", lambda url, timeout=1.5: {"ok": bool(spawned)})
+
+    mgr.start("http://127.0.0.1:4416", proxy="http://new:7891")
+    assert terminated_pids == [43210]
+    assert len(spawned) == 1
+    assert spawned[0]["env"]["HTTP_PROXY"] == "http://new:7891"
+    saved_state = json.loads((state_dir / "pot_server.json").read_text(encoding="utf-8"))
+    assert saved_state["pid"] == 55501
+    mgr.stop()
+    assert not (state_dir / "pot_server.json").exists()
+
+    # Case 2: Early process exit logs stderr tail
+    def fake_crash_popen(cmd, **kw):
+        fh = kw.get("stderr")
+        if hasattr(fh, "write"):
+            fh.write(b"fatal bind address already in use\n")
+            fh.flush()
+        p = FakeProc(cmd, kw.get("env", {}), fh)
+        p.alive = False
+        p.returncode = 1
+        return p
+
+    monkeypatch.setattr("app.core.pot._is_pid_running_pot", lambda pid, name="bgutil-pot": False)
+    monkeypatch.setattr("app.core.pot.subprocess.Popen", fake_crash_popen)
+    monkeypatch.setattr("app.core.pot.ping_pot_server", lambda url, timeout=1.5: {"ok": False})
+
+    with caplog.at_level(logging.WARNING, logger="app.core.pot"):
+        mgr.start("http://127.0.0.1:4416", proxy="")
+    assert any("fatal bind address already in use" in r.message for r in caplog.records)
+    mgr.stop()
+
+
+
