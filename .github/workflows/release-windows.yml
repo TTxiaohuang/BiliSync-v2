@@ -74,9 +74,13 @@ jobs:
           & $pyExe $getPip --no-warn-script-location
           if ($LASTEXITCODE -ne 0) { throw "get-pip failed" }
 
+          # Install setuptools & wheel and disable build isolation for embeddable Python (fixes qrcode_terminal sdist)
+          & $pyExe -m pip install --no-cache-dir --no-warn-script-location setuptools wheel
+          if ($LASTEXITCODE -ne 0) { throw "setuptools/wheel install failed" }
+
           $runtimeReqs = Join-Path $env:RUNNER_TEMP "requirements-runtime.txt"
           Get-Content "requirements.txt" | Where-Object { $_ -notmatch "^\s*pytest\b" } | Set-Content -Path $runtimeReqs -Encoding UTF8
-          & $pyExe -m pip install --no-cache-dir --no-warn-script-location -r $runtimeReqs
+          & $pyExe -m pip install --no-cache-dir --no-warn-script-location --no-build-isolation -r $runtimeReqs
           if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
           # 4. Bundle FFmpeg & FFprobe (static Windows builds) for zero-setup usage
