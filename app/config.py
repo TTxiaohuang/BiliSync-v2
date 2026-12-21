@@ -61,7 +61,6 @@ def find_tool(name: str) -> str:
     for candidate in (
         DATA_DIR / "tools" / f"{name}{suffix}",
         BASE_DIR / "tools" / f"{name}{suffix}",
-        Path(r"D:\BiliSync\tools") / f"{name}{suffix}",
     ):
         if candidate.is_file():
             resolved = str(candidate)

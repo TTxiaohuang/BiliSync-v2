@@ -1,0 +1,121 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag name (optional for manual dry-run)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-portable:
+    name: Build Windows Portable Package
+    runs-on: windows-latest
+    env:
+      PYTHON_EMBED_VERSION: "3.12.8"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Build frontend static assets
+        run: |
+          pnpm --dir frontend install --frozen-lockfile
+          pnpm --dir frontend check
+
+      - name: Assemble portable package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $out = Join-Path $PWD "dist\BiliSync-v2"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          # 1. Copy application files
+          Copy-Item -Recurse "app" (Join-Path $out "app")
+          Copy-Item -Recurse "web" (Join-Path $out "web")
+          Copy-Item "run.py","README.md","LICENSE","requirements.txt" $out
+
+          # 2. Download official Python embeddable runtime
+          $pyVer = $env:PYTHON_EMBED_VERSION
+          $pyZip = Join-Path $env:RUNNER_TEMP "python-$pyVer-embed-amd64.zip"
+          $pyDir = Join-Path $out "python"
+          Invoke-WebRequest -Uri "https://www.python.org/ftp/python/$pyVer/python-$pyVer-embed-amd64.zip" -OutFile $pyZip
+          Expand-Archive -Path $pyZip -DestinationPath $pyDir -Force
+
+          # Enable site-packages and add app root to sys.path
+          $pth = Get-ChildItem -Path $pyDir -Filter "python*._pth" | Select-Object -First 1
+          $pthContent = Get-Content $pth.FullName
+          $pthContent = $pthContent -replace "^#import site$", "import site"
+          $pthContent += ".."
+          Set-Content -Path $pth.FullName -Value $pthContent -Encoding ASCII
+
+          # 3. Bootstrap pip and install runtime dependencies (skip pytest)
+          $getPip = Join-Path $env:RUNNER_TEMP "get-pip.py"
+          Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $getPip
+          $pyExe = Join-Path $pyDir "python.exe"
+          & $pyExe $getPip --no-warn-script-location
+          if ($LASTEXITCODE -ne 0) { throw "get-pip failed" }
+
+          $runtimeReqs = Join-Path $env:RUNNER_TEMP "requirements-runtime.txt"
+          Get-Content "requirements.txt" | Where-Object { $_ -notmatch "^\s*pytest\b" } | Set-Content -Path $runtimeReqs -Encoding UTF8
+          & $pyExe -m pip install --no-cache-dir --no-warn-script-location -r $runtimeReqs
+          if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
+
+          # 4. Write portable start.bat
+          $startBat = @'
+          @echo off
+          chcp 65001 >nul
+          setlocal EnableExtensions
+          cd /d "%~dp0"
+
+          where ffmpeg >nul 2>nul
+          if errorlevel 1 (
+              if not exist "data\tools\ffmpeg.exe" if not exist "tools\ffmpeg.exe" (
+                  echo [BiliSync] 提示：未检测到 ffmpeg。音视频合并需要 ffmpeg，请将其加入系统 PATH 或放入 data\tools\ 目录。
+              )
+          )
+
+          echo [BiliSync] 正在启动服务（默认 http://127.0.0.1:8010 ）...
+          ".\python\python.exe" run.py
+          pause
+          '@
+          Set-Content -Path (Join-Path $out "start.bat") -Value $startBat -Encoding UTF8
+
+          # 5. Create empty data directories placeholder
+          New-Item -ItemType Directory -Force -Path (Join-Path $out "data\tools") | Out-Null
+
+          # 6. Create zip archive
+          $zipPath = Join-Path $PWD "dist\BiliSync-v2-windows-x64.zip"
+          Compress-Archive -Path "$out\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Write-Host "Created $zipPath"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiliSync-v2-windows-x64
+          path: dist/BiliSync-v2-windows-x64.zip
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist/BiliSync-v2-windows-x64.zip
