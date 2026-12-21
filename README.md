@@ -40,11 +40,11 @@
 
 ## 快速开始
 
-### 方式一：下载 Windows 便携包（推荐，免装 Python）
+### 方式一：下载 Windows 便携包（推荐，解压即用）
 
 1. 前往本仓库右侧的 **[Releases](../../releases)** 页面，下载最新的 `BiliSync-v2-windows-x64.zip`。
 2. 解压到本地目录后，双击运行 **`start.bat`**。
-3. 浏览器会自动打开 `http://127.0.0.1:8010`（音视频合并仍需本机安装 `ffmpeg` 或将其放到 `data/tools/`）。
+3. 浏览器会自动打开 `http://127.0.0.1:8010`（便携包已内置 Python 运行时、`ffmpeg` 与 `ffprobe`，无需任何额外安装）。
 
 ### 方式二：从源码一键启动（Windows）
 

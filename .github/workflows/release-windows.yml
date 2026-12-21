@@ -79,19 +79,41 @@ jobs:
           & $pyExe -m pip install --no-cache-dir --no-warn-script-location -r $runtimeReqs
           if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
 
-          # 4. Write portable start.bat
+          # 4. Bundle FFmpeg & FFprobe (static Windows builds) for zero-setup usage
+          $ffmpegZip = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-gpl.zip"
+          $ffmpegExtract = Join-Path $env:RUNNER_TEMP "ffmpeg-extract"
+          $toolsDir = Join-Path $out "tools"
+          New-Item -ItemType Directory -Force -Path $toolsDir | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $ffmpegZip
+          Expand-Archive -Path $ffmpegZip -DestinationPath $ffmpegExtract -Force
+          $ffmpegBin = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobeBin = Get-ChildItem -Path $ffmpegExtract -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpegBin -or -not $ffprobeBin) { throw "Failed to locate ffmpeg.exe / ffprobe.exe in archive" }
+          Copy-Item $ffmpegBin.FullName (Join-Path $toolsDir "ffmpeg.exe") -Force
+          Copy-Item $ffprobeBin.FullName (Join-Path $toolsDir "ffprobe.exe") -Force
+
+          # Include third-party notice for bundled FFmpeg
+          $notice = @"
+          Third-Party Notices
+          ===================
+
+          This portable archive bundles unmodified FFmpeg executables (tools\ffmpeg.exe,
+          tools\ffprobe.exe) from BtbN/FFmpeg-Builds:
+            https://github.com/BtbN/FFmpeg-Builds
+
+          FFmpeg is licensed under the GNU General Public License (GPL) version 3 or later
+          (depending on build configuration). Source code is available from:
+            https://ffmpeg.org/download.html
+            https://github.com/BtbN/FFmpeg-Builds
+          "@
+          Set-Content -Path (Join-Path $out "THIRD_PARTY_NOTICES.txt") -Value $notice -Encoding UTF8
+
+          # 5. Write portable start.bat
           $startBat = @'
           @echo off
           chcp 65001 >nul
           setlocal EnableExtensions
           cd /d "%~dp0"
-
-          where ffmpeg >nul 2>nul
-          if errorlevel 1 (
-              if not exist "data\tools\ffmpeg.exe" if not exist "tools\ffmpeg.exe" (
-                  echo [BiliSync] 提示：未检测到 ffmpeg。音视频合并需要 ffmpeg，请将其加入系统 PATH 或放入 data\tools\ 目录。
-              )
-          )
 
           echo [BiliSync] 正在启动服务（默认 http://127.0.0.1:8010 ）...
           ".\python\python.exe" run.py
@@ -99,10 +121,10 @@ jobs:
           '@
           Set-Content -Path (Join-Path $out "start.bat") -Value $startBat -Encoding UTF8
 
-          # 5. Create empty data directories placeholder
+          # 6. Create empty data directories placeholder
           New-Item -ItemType Directory -Force -Path (Join-Path $out "data\tools") | Out-Null
 
-          # 6. Create zip archive
+          # 7. Create zip archive
           $zipPath = Join-Path $PWD "dist\BiliSync-v2-windows-x64.zip"
           Compress-Archive -Path "$out\*" -DestinationPath $zipPath -CompressionLevel Optimal
           Write-Host "Created $zipPath"
