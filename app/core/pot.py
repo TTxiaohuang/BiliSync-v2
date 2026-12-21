@@ -168,7 +168,10 @@ def is_pot_plugin_installed() -> bool:
     """Return True if the bgutil PO Token yt-dlp plugin is available (local dir or site-packages)."""
     if find_pot_plugin_dir() is not None:
         return True
-    return importlib.util.find_spec("yt_dlp_plugins.extractor.getpot_bgutil") is not None
+    try:
+        return importlib.util.find_spec("yt_dlp_plugins.extractor.getpot_bgutil") is not None
+    except ModuleNotFoundError:
+        return False
 
 
 def _parse_local_endpoint(base_url: str) -> tuple[bool, str, int]:
